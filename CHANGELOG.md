@@ -4,6 +4,15 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.13 — 2026-12-10
+
+Tests for the `nullyn rt` start-up path and the device table, using a fake `sounddevice` (issue #73). Tests only; no library code changed and audio output is bit-identical.
+
+- New `tests/test_cli_rt.py` (23 cases) puts an in-process stand-in for `sounddevice` in `sys.modules`: `query_devices`, `default.device`, and a `Stream` context manager that drives the real `RtCallback` with a few blocks. A patched `time.sleep` stops the 1 Hz status loop with Ctrl-C after one status line, so CI needs no audio hardware.
+- Covered: `nullyn list-devices` and `nullyn rt --list-devices` output with default-device marks; the install hint when `sounddevice` is missing; device lookup by index, by name substring with the input/output filter, no match, and ambiguous match; input/output channel-count errors, `closedloop` without `--ref-channel`, bad `--blocksize` and `--latency` (none of these open a stream); the `sd.Stream` arguments (sample rate, block size, devices, channel counts, dtype, latency); `auto` without a reference falling back to notch; mono output devices; the FIFO-delay warning for a block that is not a multiple of the engine block; the `--priority` and `--gc-freeze` hints; reported-latency fallbacks; and the status line and shutdown summary.
+- The audio the fake stream receives is checked bit-exact against the engine run directly on the same input (closed loop on output channel 3, notch on channel 1), with the other output channels zeroed.
+- Line coverage: `cli.py` 74% → 98%, package 86% → 90%.
+
 ## 0.4.12 — 2026-12-09
 
 Real-time callback robustness and input validation (issue #71). Engine DSP is unchanged; audio output is bit-identical.
