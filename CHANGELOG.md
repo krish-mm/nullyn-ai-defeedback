@@ -4,6 +4,14 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.16 — 2026-12-10
+
+Tests for the numba kernel bodies and the no-numba fallback (issue #77). Tests only; no library code changed and audio output is bit-identical.
+
+- New `tests/test_accel_pyfuncs.py` (13 cases). `_levinson_nb.py_func` and `_sosfilt_nb.py_func`, the original Python bodies of the numba kernels, are compared with `scipy.linalg.solve_toeplitz` and `scipy.signal.sosfilt` for several orders and filter counts, with `a0 != 1`, white noise, an empty block and state continuation; the compiled kernels are compared with the Python bodies; `sosfilt` is checked not to modify the caller's state array.
+- `NULLYN_NUMBA=0` is run in a subprocess, so the fallback branch (`HAS_NUMBA` false, kernels `None`, `warmup()` a no-op, SciPy results bit-equal) is exercised even when numba is installed. Without numba the kernel tests skip (12 skipped, 1 passed).
+- Line coverage: `_accel.py` 46% → 90%, package 90% → 92% (`pytest-cov`, numba installed). The remaining `_accel.py` lines are the `ImportError` branch of the numba import and the lines that only run without numba in the same process.
+
 ## 0.4.15 — 2026-12-10
 
 CI runs on more than one Python and dependency set (issue #76). Library code and audio output unchanged.
