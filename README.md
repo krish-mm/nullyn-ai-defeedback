@@ -328,7 +328,9 @@ and notch filters add no look-ahead.
 scratch buffers (NumPy 2 or newer): 4.53 MB at 48 kHz and 1.53 MB at 16 kHz
 (3.93 and 1.33 MB for 0.4.13 by the same count), in exchange for a lower
 transient allocation per block, 413.8 → 158.1 KiB at 48 kHz and
-140.8 → 77.5 KiB at 16 kHz.
+140.8 → 77.5 KiB at 16 kHz. Since 0.4.17 one more (P, K) buffer is kept
+(4.72 MB at 48 kHz, 1.60 MB at 16 kHz) and the per-block transient peak is
+37.4 KiB at 48 kHz and 13.4 KiB at 16 kHz.
 
 ### Time and space per stage
 

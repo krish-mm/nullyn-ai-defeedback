@@ -4,6 +4,15 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.17 — 2026-12-11
+
+Filter update without the NumPy iterator buffer (issue #81). Audio output is byte-identical to 0.4.16.
+
+- `_adapt` multiplied `conj(X)` by `E / nrm` through a stride-0 broadcast, which makes NumPy allocate a 128 KiB iterator buffer on every call (130.9 KiB by tracemalloc, twice per block). `E / nrm` is now written into a persistent (P, K) buffer and the product uses that. Same products, same values.
+- Transient allocation per `process()` block (`bench_latency.py`, tracemalloc peak): 48 kHz 158.1 → 37.4 KiB, 16 kHz 77.5 → 13.4 KiB (413.8 and 140.8 KiB before 0.4.14). Persistent array memory: 4.53 → 4.72 MB at 48 kHz, 1.53 → 1.60 MB at 16 kHz.
+- Speed: no measurable change. Six interleaved main/branch pairs (`bench_latency.py`, 48 kHz closed loop, seed 20261126): median 0.679–0.727 ms (main) vs 0.688–0.748 ms (branch), p95 1.927–2.021 vs 1.946–2.144 ms, p99 2.364–2.766 vs 2.531–3.027 ms. The ranges overlap; the isolated multiply is 14.2 vs 13.8 µs.
+- New test in `tests/test_afc_fft_buffers.py`: the tiled product is bit-equal to the broadcast form and one `_adapt` call peaks below 64 KiB (it was 145 KiB).
+
 ## 0.4.16 — 2026-12-10
 
 Tests for the numba kernel bodies and the no-numba fallback (issue #77). Tests only; no library code changed and audio output is bit-identical.

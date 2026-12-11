@@ -130,6 +130,10 @@ class ClosedLoopAFC:
         self._lag_win = np.exp(-0.5 * (0.01 * np.arange(lpc_order + 1)) ** 2)
         self._pad_e = np.zeros(2 * self.B)    # [0]*B + residual
         self._pad_x = np.empty(2 * self.B)    # previous block + new block
+        # E / nrm tiled over the P partitions (issue #81): multiplying by a
+        # (P, K) buffer avoids the 128 KiB buffer NumPy's iterator allocates
+        # for a stride-0 broadcast operand.
+        self._vt = np.empty((self.P, self.B + 1), dtype=complex)
         self._fft_out = _FFT_OUT
         if self._fft_out:
             # Persistent FFT buffers (issue #75): irfft output (second half
@@ -298,7 +302,10 @@ class ClosedLoopAFC:
         pad[B:] = ew
         E = np.fft.rfft(pad)
         cXs, nrm = shared if shared is not None else self._adapt_shared()
-        G = np.multiply(cXs, (E / nrm)[None, :], out=self._G)
+        vt = self._vt
+        np.divide(E, nrm, out=vt[0])
+        vt[1:] = vt[0]
+        G = np.multiply(cXs, vt, out=self._G)
         if self._fft_out:
             # gt = irfft(G)[:, :B], then rfft of gt zero-padded to 2B. Write
             # the irfft into a persistent (P, 2B) buffer, zero its second

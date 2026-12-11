@@ -90,3 +90,32 @@ def test_reset_keeps_buffers_usable(monkeypatch):
         a = afc.process(mic[i]); afc.push_ref(ref[i])
         b = afc2.process(mic[i]); afc2.push_ref(ref[i])
         assert a.tobytes() == b.tobytes()
+
+
+@needs_out
+def test_adapt_broadcast_multiply_matches_reference_and_allocates_little():
+    """The tiled E / nrm buffer gives the same G as the broadcast form (issue #81)."""
+    import tracemalloc
+    afc = ClosedLoopAFC(fs=48000, detector=None, fallback=False)
+    rng = np.random.default_rng(2)
+    B = afc.B
+    for _ in range(130):
+        afc.process(0.05 * rng.standard_normal(B))
+        afc.push_ref(0.05 * rng.standard_normal(B))
+    cXs, nrm = afc._adapt_shared()
+    E = np.fft.rfft(np.r_[np.zeros(B), 0.05 * rng.standard_normal(B)])
+    want = np.multiply(cXs, (E / nrm)[None, :])
+    vt = afc._vt
+    np.divide(E, nrm, out=vt[0])
+    vt[1:] = vt[0]
+    assert np.multiply(cXs, vt).tobytes() == want.tobytes()
+    e = 0.05 * rng.standard_normal(B)
+    afc._adapt(afc.W, afc.mu, e, afc.eh_w, (cXs, nrm))  # warm
+    tracemalloc.start()
+    tracemalloc.reset_peak()
+    base = tracemalloc.get_traced_memory()[0]
+    afc._adapt(afc.W, afc.mu, e, afc.eh_w, (cXs, nrm))
+    peak = tracemalloc.get_traced_memory()[1] - base
+    tracemalloc.stop()
+    # 145 KiB before this change (a 128 KiB iterator buffer), about 14 after.
+    assert peak < 64 * 1024, peak // 1024
