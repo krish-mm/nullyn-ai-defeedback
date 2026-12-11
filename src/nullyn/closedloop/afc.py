@@ -134,6 +134,11 @@ class ClosedLoopAFC:
         # (P, K) buffer avoids the 128 KiB buffer NumPy's iterator allocates
         # for a stride-0 broadcast operand.
         self._vt = np.empty((self.P, self.B + 1), dtype=complex)
+        # Scratch for _update_lpc (issue #82); same ufuncs, persistent outputs.
+        self._lpc_w = np.empty(self.win)
+        self._ltp_sq2 = np.empty(seg_len)
+        self._ltp_sq = np.zeros(seg_len + 1)
+        self._ltp_den = np.empty(seg_len + 1 - self.corr_len)
         self._fft_out = _FFT_OUT
         if self._fft_out:
             # Persistent FFT buffers (issue #75): irfft output (second half
@@ -496,7 +501,7 @@ class ClosedLoopAFC:
         return y[len(cur) - 1:len(seg)]
 
     def _update_lpc(self):
-        w = self.eh * self.lpc_win
+        w = np.multiply(self.eh, self.lpc_win, out=self._lpc_w)
         # Only lags 0..ord are needed. np.correlate(w, w, "full") computed all
         # 2*len(w)-1 lags (O(len(w)^2)); these p+1 dot products are O(len(w)*p)
         # and give the same values (each lag is the same dot product).
@@ -524,8 +529,12 @@ class ClosedLoopAFC:
                 if len(res) > left:
                     seg = res[-left:-right]
                     c = self._correlate_valid(seg, cur)[::-1]
-                    sq = np.concatenate([[0.0], np.cumsum(seg ** 2)])
-                    den = (sq[self.corr_len:] - sq[:-self.corr_len])[::-1] + 1e-12
+                    # sq[0] stays 0.0; sq[1:] is the running sum of seg ** 2.
+                    sq = self._ltp_sq
+                    np.cumsum(np.square(seg, out=self._ltp_sq2), out=sq[1:])
+                    den = np.subtract(sq[self.corr_len:], sq[:-self.corr_len],
+                                      out=self._ltp_den)[::-1]
+                    den += 1e-12
                     n = min(len(c), len(den))
                     c, den = c[:n], den[:n]
                     sc_ = np.where(c > 0, c * c / den, 0.0)

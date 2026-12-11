@@ -4,6 +4,16 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.20 — 2026-12-11
+
+Side chain and LPC/LTP update: scratch buffers for the temporaries (issue #82). Output is bit-identical.
+
+- `SideChain.analyze` computes the spectrum (`buf * win`, `rfft`, `|X| ** 2`, `log10`), the spectral flux and the mean power into persistent buffers, with the same ufuncs in the same order. The `rfft` output buffer is used on NumPy 2.0 or newer; older NumPy keeps the allocating FFT call.
+- `ClosedLoopAFC._update_lpc` windows the error history and builds the LTP energy sums (`seg ** 2`, cumulative sum, windowed difference) in persistent buffers.
+- Measured with tracemalloc on NumPy 2.5: peak per `analyze` call 109.9 -> 73.8 KiB, per `_update_lpc` call 106.4 -> 82.3 KiB (48 kHz). `bench_latency.py` per-block allocation peak, maximum over blocks: closed loop 123.7 -> 95.2 KiB at 48 kHz and 43.2 -> 31.0 KiB at 16 kHz, notch only 90.2 -> 54.0 KiB; the median over blocks is unchanged (37.4 / 13.4 / 4.3 KiB). Persistent engine memory 4.72 -> 4.86 MB at 48 kHz and 1.60 -> 1.64 MB at 16 kHz.
+- Six interleaved benchmark pairs (seed 20261126) show no consistent timing change: the paired median difference is -0.001 ms at 48 kHz and -0.005 ms at 16 kHz, within run-to-run noise.
+- New `tests/test_sidechain_lpc_buffers.py`: the spectrum history equals the reference formula byte for byte, the LPC window and LTP energy sums equal the previous expressions, and the per-call allocation peaks are bounded.
+
 ## 0.4.19 — 2026-12-11
 
 `scripts/record_session.py`: channel validation, honest docstring, closed log file, tests (issue #84). No change to the engine or the audio path.
