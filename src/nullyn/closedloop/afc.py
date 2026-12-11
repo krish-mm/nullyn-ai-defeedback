@@ -32,6 +32,20 @@ from scipy import fft as _sfft
 from ..constants import DEFAULT_BLOCK_MS, RESEARCH_FS
 from ..notch import NullynV0
 
+# numpy.fft gained ``out=`` in NumPy 2.0. With it the filter update and the
+# filter output reuse persistent buffers instead of allocating about 0.6 MB of
+# (P, 2B) / (P, K) temporaries per call (issue #75). Older NumPy keeps the
+# allocating path; both give identical values.
+def _numpy_has_fft_out():
+    try:
+        major = int(np.__version__.split(".")[0])
+    except ValueError:
+        return False
+    return major >= 2
+
+
+_FFT_OUT = _numpy_has_fft_out()
+
 
 def afc_block_size(fs, block_ms=DEFAULT_BLOCK_MS):
     """Return the AFC block length in samples (4 ms by default)."""
@@ -116,6 +130,15 @@ class ClosedLoopAFC:
         self._lag_win = np.exp(-0.5 * (0.01 * np.arange(lpc_order + 1)) ** 2)
         self._pad_e = np.zeros(2 * self.B)    # [0]*B + residual
         self._pad_x = np.empty(2 * self.B)    # previous block + new block
+        self._fft_out = _FFT_OUT
+        if self._fft_out:
+            # Persistent FFT buffers (issue #75): irfft output (second half
+            # zeroed for the zero-padded rfft), rfft output, the (P, K)
+            # product in the filter output, and its sum over partitions.
+            self._gt_buf = np.empty((self.P, 2 * self.B))
+            self._R_buf = np.empty((self.P, self.B + 1), dtype=complex)
+            self._prod = np.empty((self.P, self.B + 1), dtype=complex)
+            self._yacc = np.empty(self.B + 1, dtype=complex)
         self._db_cache = {}
         self.out_fs = out_fs
         self.ref_fs = ref_fs
@@ -232,6 +255,12 @@ class ClosedLoopAFC:
 
     def _yhat(self, W):
         B = self.B
+        if self._fft_out:
+            # Same products and the same partition-by-partition sum as
+            # np.sum(X * W, axis=0), without the (P, K) temporary.
+            np.multiply(self.X, W, out=self._prod)
+            np.add.reduce(self._prod, axis=0, out=self._yacc)
+            return np.fft.irfft(self._yacc, n=2 * B)[B:]
         return np.fft.irfft(np.sum(self.X * W, axis=0), n=2 * B)[B:]
 
     def _adapt_shared(self):
@@ -270,10 +299,21 @@ class ClosedLoopAFC:
         E = np.fft.rfft(pad)
         cXs, nrm = shared if shared is not None else self._adapt_shared()
         G = np.multiply(cXs, (E / nrm)[None, :], out=self._G)
-        gt = np.fft.irfft(G, axis=1, n=2 * B)[:, :B]
-        # rfft(n=2B) zero-pads exactly like concatenating zeros; the in-place
-        # *= and += give the same values as W + mu * R without new (P, K) arrays.
-        R = np.fft.rfft(gt, n=2 * B, axis=1)
+        if self._fft_out:
+            # gt = irfft(G)[:, :B], then rfft of gt zero-padded to 2B. Write
+            # the irfft into a persistent (P, 2B) buffer, zero its second
+            # half, and take the rfft of the buffer directly: same values,
+            # no strided copy and no new (P, 2B) / (P, K) arrays.
+            gt = self._gt_buf
+            np.fft.irfft(G, axis=1, n=2 * B, out=gt)
+            gt[:, B:] = 0.0
+            R = np.fft.rfft(gt, axis=1, out=self._R_buf)
+        else:
+            gt = np.fft.irfft(G, axis=1, n=2 * B)[:, :B]
+            # rfft(n=2B) zero-pads exactly like concatenating zeros.
+            R = np.fft.rfft(gt, n=2 * B, axis=1)
+        # The in-place *= and += give the same values as W + mu * R without
+        # new (P, K) arrays.
         R *= mu
         W += R
         return W, fir_state

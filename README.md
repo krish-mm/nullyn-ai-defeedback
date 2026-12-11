@@ -324,7 +324,11 @@ and notch filters add no look-ahead.
 
 **Persistent memory** (NumPy arrays held by the engine after 400 blocks):
 3.89 MB at 48 kHz (1.84 MB of it side-chain history) and 1.31 MB at 16 kHz
-(0.61 MB side chain).
+(0.61 MB side chain) at 0.4.8. Since 0.4.14 the canceller keeps its FFT
+scratch buffers (NumPy 2 or newer): 4.53 MB at 48 kHz and 1.53 MB at 16 kHz
+(3.93 and 1.33 MB for 0.4.13 by the same count), in exchange for a lower
+transient allocation per block, 413.8 → 158.1 KiB at 48 kHz and
+140.8 → 77.5 KiB at 16 kHz.
 
 ### Time and space per stage
 

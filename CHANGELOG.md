@@ -4,6 +4,15 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.14 — 2026-12-10
+
+Persistent FFT buffers in the canceller (issue #75). Audio output is byte-identical to 0.4.13.
+
+- The filter update (`_adapt`) and the filter output (`_yhat`) reuse persistent buffers instead of allocating a (P, 2B) irfft output, a zero-padded strided copy, a (P, K) rfft output and a (P, K) product on every call. Needs `numpy.fft` `out=` (NumPy 2.0); older NumPy keeps the previous path, with the same values.
+- Transient allocation per `process()` block (`bench_latency.py`, tracemalloc peak): 48 kHz 413.8 → 158.1 KiB, 16 kHz 140.8 → 77.5 KiB. Persistent array memory goes up by the buffers: 3.93 → 4.53 MB at 48 kHz, 1.33 → 1.53 MB at 16 kHz.
+- Speed: paired in-process A/B of the canceller alone (48 kHz, `ClosedLoopAFC.process` + `push_ref`, 10 alternating rounds, seeded): median 0.526 → 0.504 ms (-4.3%), p95 0.813 → 0.785 ms, p99 0.889 → 0.835 ms; every round of the new path was faster than every round of the old one. In the full engine benchmark (`bench_latency.py`, 6 interleaved main/branch pairs) the difference is inside the run-to-run noise: median 0.648–0.689 (main) vs 0.634–0.671 ms (branch), p95 1.665–1.812 vs 1.665–1.828 ms, p99 1.786–2.159 vs 1.844–2.101 ms.
+- New `tests/test_afc_fft_buffers.py` (bit-identical to the allocating path over 260 blocks at 16 and 48 kHz with and without tracking, `_yhat` against the reference formula, allocation ceiling, reset).
+
 ## 0.4.13 — 2026-12-10
 
 Tests for the `nullyn rt` start-up path and the device table, using a fake `sounddevice` (issue #73). Tests only; no library code changed and audio output is bit-identical.
