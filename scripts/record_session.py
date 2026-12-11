@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """Log a real-room v1 test session to CSV.
 
-This script is the capture tool for the README "Real-time" results table,
-which is pending Krish's room tests. It does not invent results.
+This script is the capture tool for real-room v1 test sessions (issue #3,
+see the Room test issue template). It logs what happened; it does not invent
+results, and nothing in the file is a published number until someone reports it.
 
 CSV columns:
   timestamp_iso, elapsed_s, event, latency_ms, block_budget_ms, gain_step_db,
   howl_freq_hz, howl_score, note
+
+``latency_ms`` is the time one audio callback spent computing (``engine.process``
+and the logging side chain), in milliseconds. It is not the round-trip latency
+through the interface and the room: that needs a loopback measurement.
+``block_budget_ms`` is the callback block length, the most the compute may take.
 
 Events:
   start, stop, callback, xrun, gbf_step, howl_on, howl_off, mark
@@ -35,7 +41,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import numpy as np
 
-from nullyn.cli import _resolve_device, _require_sounddevice, parse_latency, resolve_blocksize
+from nullyn.cli import (_resolve_device, _require_sounddevice, parse_latency,
+                        resolve_blocksize, validate_channels)
 from nullyn.engine import NullynEngine
 from nullyn.features import SideChain
 from nullyn.notch import NullynV0
@@ -66,6 +73,10 @@ def main(argv=None):
                    help="detector score at which a side-chain howl_on event is logged")
     args = p.parse_args(argv)
 
+    validate_channels(args.mic_channel, args.ref_channel, args.output_channel)
+    if args.samplerate <= 0:
+        raise SystemExit("--samplerate must be positive")
+
     sd = _require_sounddevice()
     in_dev = _resolve_device(sd, args.input_device, "input")
     out_dev = _resolve_device(sd, args.output_device, "output")
@@ -89,13 +100,12 @@ def main(argv=None):
     howl_flag = {"on": False}
 
     out_path = Path(args.output)
+    fh = None
     fieldnames = [
         "timestamp_iso", "elapsed_s", "event", "latency_ms", "block_budget_ms",
         "gain_step_db", "howl_freq_hz", "howl_score", "note",
     ]
-    fh = out_path.open("w", newline="")
-    writer = csv.DictWriter(fh, fieldnames=fieldnames)
-    writer.writeheader()
+    writer = None
     t0 = time.perf_counter()
     lock = threading.Lock()
 
@@ -145,65 +155,70 @@ def main(argv=None):
                 log(event="howl_off", howl_freq_hz=f"{cands[i]['f']:.1f}",
                     howl_score=f"{p[i]:.3f}", note="side-chain detector")
 
-    log(event="start", note=(
-        f"input={in_info['name']!s}; output={out_info['name']!s}; "
-        f"fs={fs}; block={blocksize}; fifo_delay_samples={fifo_delay}; latency={latency}; "
-        f"mode={mode}; detector={args.detector}; "
-        f"zone=America/Chicago; this file is a log, not a published result"
-    ))
-    stream = sd.Stream(
-        samplerate=fs,
-        blocksize=blocksize,
-        device=(in_dev, out_dev),
-        channels=(n_in, n_out),
-        dtype="float32",
-        callback=callback,
-        latency=latency,
-    )
-    print(f"recording session log -> {out_path}")
-    print(f"  in:  {in_info['name']}  mic ch {mic_ch}"
-          + (f"  ref ch {ref_ch}" if ref_ch else "  (no reference)"))
-    print(f"  out: {out_info['name']}  ch {out_ch}")
-    print("  keys: g [dB] = gain step,  h = howl heard,  c = howl cleared,  m note,  q = quit")
-    with stream:
-        try:
-            while True:
-                line = sys.stdin.readline()
-                if not line:
-                    break
-                line = line.strip()
-                if not line:
-                    continue
-                cmd, *rest = line.split(None, 1)
-                cmd = cmd.lower()
-                note = rest[0] if rest else ""
-                if cmd in {"q", "quit"}:
-                    break
-                if cmd in {"g", "gain"}:
-                    db = ""
-                    if note:
-                        try:
-                            db = f"{float(note.split()[0]):.2f}"
-                            note = " ".join(note.split()[1:])
-                        except ValueError:
-                            pass
-                    log(event="gbf_step", gain_step_db=db, note=note or "operator gain step")
-                    print(f"  logged gbf_step {db}")
-                elif cmd in {"h", "howl"}:
-                    log(event="howl_on", note=note or "operator heard howl")
-                    print("  logged howl_on (operator)")
-                elif cmd in {"c", "clear"}:
-                    log(event="howl_off", note=note or "operator heard howl clear")
-                    print("  logged howl_off (operator)")
-                elif cmd in {"m", "mark"}:
-                    log(event="mark", note=note)
-                    print("  logged mark")
-                else:
-                    print("  unknown command; use g, h, c, m, or q")
-        except KeyboardInterrupt:
-            pass
-    log(event="stop")
-    fh.close()
+    fh = out_path.open("w", newline="")
+    writer = csv.DictWriter(fh, fieldnames=fieldnames)
+    writer.writeheader()
+    try:
+        log(event="start", note=(
+            f"input={in_info['name']!s}; output={out_info['name']!s}; "
+            f"fs={fs}; block={blocksize}; fifo_delay_samples={fifo_delay}; latency={latency}; "
+            f"mode={mode}; detector={args.detector}; "
+            f"zone=America/Chicago; this file is a log, not a published result"
+        ))
+        stream = sd.Stream(
+            samplerate=fs,
+            blocksize=blocksize,
+            device=(in_dev, out_dev),
+            channels=(n_in, n_out),
+            dtype="float32",
+            callback=callback,
+            latency=latency,
+        )
+        print(f"recording session log -> {out_path}")
+        print(f"  in:  {in_info['name']}  mic ch {mic_ch}"
+              + (f"  ref ch {ref_ch}" if ref_ch else "  (no reference)"))
+        print(f"  out: {out_info['name']}  ch {out_ch}")
+        print("  keys: g [dB] = gain step,  h = howl heard,  c = howl cleared,  m note,  q = quit")
+        with stream:
+            try:
+                while True:
+                    line = sys.stdin.readline()
+                    if not line:
+                        break
+                    line = line.strip()
+                    if not line:
+                        continue
+                    cmd, *rest = line.split(None, 1)
+                    cmd = cmd.lower()
+                    note = rest[0] if rest else ""
+                    if cmd in {"q", "quit"}:
+                        break
+                    if cmd in {"g", "gain"}:
+                        db = ""
+                        if note:
+                            try:
+                                db = f"{float(note.split()[0]):.2f}"
+                                note = " ".join(note.split()[1:])
+                            except ValueError:
+                                pass
+                        log(event="gbf_step", gain_step_db=db, note=note or "operator gain step")
+                        print(f"  logged gbf_step {db}")
+                    elif cmd in {"h", "howl"}:
+                        log(event="howl_on", note=note or "operator heard howl")
+                        print("  logged howl_on (operator)")
+                    elif cmd in {"c", "clear"}:
+                        log(event="howl_off", note=note or "operator heard howl clear")
+                        print("  logged howl_off (operator)")
+                    elif cmd in {"m", "mark"}:
+                        log(event="mark", note=note)
+                        print("  logged mark")
+                    else:
+                        print("  unknown command; use g, h, c, m, or q")
+            except KeyboardInterrupt:
+                pass
+        log(event="stop")
+    finally:
+        fh.close()
     print(f"wrote {out_path}")
     return 0
 
