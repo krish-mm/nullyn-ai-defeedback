@@ -4,6 +4,15 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.18 — 2026-12-11
+
+`nullyn process` fails cleanly and no longer truncates the output to a short reference (issue #83). Engine and audio output unchanged for valid equal-length inputs.
+
+- A missing or non-audio input file, a missing or non-audio reference file, and an output path that cannot be written now end with one line (`nullyn process: cannot read mic file 'x': ...`, exit 1) instead of a `soundfile.LibsndfileError` traceback.
+- A reference shorter than the mic used to cut the mic, and the output, to the shorter length without a word (48,000-sample mic with a 30,000-sample ref wrote 30,000 samples). The whole mic is now processed, the missing reference is treated as silence, and a note goes to stderr. A longer reference is cut to the mic length, as before.
+- A multi-channel mic or reference file is still read as channel 1; stderr now says so.
+- New `tests/test_cli_process.py` (8 cases): each message, short and long reference against explicitly padded or cut files (byte-equal output), the stereo note, and equal-length mono input driven against the engine directly.
+
 ## 0.4.17 — 2026-12-11
 
 Filter update without the NumPy iterator buffer (issue #81). Audio output is byte-identical to 0.4.16.
