@@ -16,6 +16,9 @@ import numpy as np
 
 from .constants import RESEARCH_FS
 
+# numpy.fft ``out=`` needs NumPy 2.0 (see closedloop/afc.py, issue #75).
+_FFT_OUT = int(np.__version__.split(".")[0]) >= 2
+
 NFFT_AT_16K = 1024  # 64 ms window at 16 kHz
 HOP_AT_16K = 256    # 16 ms hop
 NCAND = 5           # candidate peaks per frame
@@ -77,6 +80,12 @@ class SideChain:
         self._near_prev = np.empty(self.nb, dtype=bool)
         self._prev_run = np.empty(self.nb, dtype=self.run.dtype)
         self._bf = np.empty(self.nb, dtype=float)
+        # Scratch for the spectrum and the flux / mean-power sums (issue #82):
+        # the same ufuncs in the same order, writing into persistent buffers.
+        self._wbuf = np.empty(self.nfft)
+        self._Pbuf = np.empty(self.nb)
+        self._tmp = np.empty(self.nb)
+        self._Xbuf = np.empty(self.nb, dtype=complex) if _FFT_OUT else None
 
     def reset(self):
         self.buf[:] = 0
@@ -172,10 +181,23 @@ class SideChain:
         return out
 
     def analyze(self):
-        X = np.fft.rfft(self.buf * self.win)
-        P = 10 * np.log10(np.abs(X) ** 2 + 1e-12)
+        # P = 10 * log10(|rfft(buf * win)| ** 2 + 1e-12), evaluated in place.
+        np.multiply(self.buf, self.win, out=self._wbuf)
+        if _FFT_OUT:
+            X = np.fft.rfft(self._wbuf, out=self._Xbuf)
+        else:
+            X = np.fft.rfft(self._wbuf)
+        P = self._Pbuf
+        np.abs(X, out=P)
+        np.square(P, out=P)
+        P += 1e-12
+        np.log10(P, out=P)
+        P *= 10
         prev = self.hist[(self.t - 1) % HIST]
-        flux = float(np.mean(np.maximum(P - prev, 0)[self.kmin:self.kmax]))
+        tmp = self._tmp
+        np.subtract(P, prev, out=tmp)
+        np.maximum(tmp, 0, out=tmp)
+        flux = float(np.mean(tmp[self.kmin:self.kmax]))
         i = self.t % HIST
         self.hist[i] = P
         self.flux_hist[i] = flux
@@ -202,7 +224,10 @@ class SideChain:
         bf = self._neighbors_max(self.birth_flux, self._pad_f, self._bf)
         self.birth_flux = np.where(born, flux, np.where(cont, bf, 0.0))
         self.run = newrun
-        meanP = 10 * np.log10(np.mean(10 ** (P[lo:hi] / 10)) + 1e-12)
+        pw = tmp[:hi - lo]
+        np.divide(P[lo:hi], 10, out=pw)
+        np.power(10, pw, out=pw)
+        meanP = 10 * np.log10(np.mean(pw) + 1e-12)
         maxP = np.max(P[lo:hi])
         cands = []
         if len(k):
