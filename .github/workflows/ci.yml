@@ -1,4 +1,5 @@
-# Tests and a latency regression check on every pull request (issue #23).
+# Tests (Python 3.10-3.13, minimum dependency versions, numba) and a latency
+# regression check on every pull request (issues #23, #76).
 # The audio quality gate (scripts/quality_gate.py) stays local: it needs the
 # private research workspace.
 name: ci
@@ -13,6 +14,38 @@ permissions:
 
 jobs:
   test:
+    name: test (py${{ matrix.python }}${{ matrix.label }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
+        label: [""]
+        include:
+          # The lower bounds declared in pyproject.toml (issue #76).
+          - python: "3.10"
+            label: " min-deps"
+            constraints: "numpy==1.24.* scipy==1.11.* soundfile==0.12.*"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: System libraries (libsndfile, PortAudio)
+        run: sudo apt-get update && sudo apt-get install -y libsndfile1 libportaudio2
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+      - name: Pin the minimum NumPy / SciPy / soundfile
+        if: matrix.constraints
+        run: python -m pip install ${{ matrix.constraints }}
+      - name: Versions
+        run: python -c "import sys, numpy, scipy; print(sys.version.split()[0], 'numpy', numpy.__version__, 'scipy', scipy.__version__)"
+      - name: pytest
+        run: python -m pytest
+
+  test-numba:
+    # The numba kernels (nullyn[fast]) are the notch path on a laptop that
+    # installed the extra; the other jobs only see the SciPy fallback.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,8 +54,10 @@ jobs:
           python-version: "3.12"
       - name: System libraries (libsndfile, PortAudio)
         run: sudo apt-get update && sudo apt-get install -y libsndfile1 libportaudio2
-      - name: Install
-        run: python -m pip install -e ".[dev]"
+      - name: Install with numba
+        run: python -m pip install -e ".[dev,fast]"
+      - name: numba is active
+        run: python -c "import nullyn._accel as a; assert a.HAS_NUMBA, 'numba not imported'; print('numba kernels active')"
       - name: pytest
         run: python -m pytest
 
