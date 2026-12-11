@@ -22,19 +22,40 @@ def _engine_from_args(args, fs):
     )
 
 
+def _read_channel_one(path, label):
+    """Read ``path`` and return ``(samples of channel 1, sample rate)``.
+
+    A file that cannot be opened ends the run with a one-line message instead
+    of a traceback; a multi-channel file is read as channel 1, and says so.
+    """
+    import soundfile as sf
+
+    try:
+        data, fs = sf.read(path, always_2d=True, dtype="float64")
+    except (OSError, RuntimeError) as exc:
+        raise SystemExit(f"nullyn process: cannot read {label} {str(path)!r}: {exc}") from exc
+    if data.shape[1] > 1:
+        print(f"nullyn process: {label} {str(path)!r} has {data.shape[1]} channels; "
+              "using channel 1", file=sys.stderr)
+    return data[:, 0], fs
+
+
 def cmd_process(args):
     import soundfile as sf
 
-    mic, fs = sf.read(args.mic, always_2d=True, dtype="float64")
-    mic = mic[:, 0]
+    mic, fs = _read_channel_one(args.mic, "mic file")
     ref = None
     if args.ref:
-        r, fs_r = sf.read(args.ref, always_2d=True, dtype="float64")
+        ref, fs_r = _read_channel_one(args.ref, "reference file")
         if fs_r != fs:
             raise SystemExit(f"reference sample rate {fs_r} does not match mic rate {fs}")
-        ref = r[:, 0]
-        n = min(len(mic), len(ref))
-        mic, ref = mic[:n], ref[:n]
+        if len(ref) < len(mic):
+            # Keep the whole mic file: the speaker feed after the end of the
+            # reference file is treated as silence (issue #83).
+            print(f"nullyn process: reference is shorter than the mic ({len(ref)} < "
+                  f"{len(mic)} samples); padding it with silence", file=sys.stderr)
+            ref = np.concatenate([ref, np.zeros(len(mic) - len(ref))])
+        ref = ref[:len(mic)]
     engine = _engine_from_args(args, fs)
     # Process in engine-sized blocks so closed-loop stays aligned.
     B = engine.block
@@ -50,7 +71,10 @@ def cmd_process(args):
         else:
             y = engine.process(block, None if ref is None else ref[sl])
         out[sl] = y
-    sf.write(args.output, out, fs)
+    try:
+        sf.write(args.output, out, fs)
+    except (OSError, RuntimeError) as exc:
+        raise SystemExit(f"nullyn process: cannot write {str(args.output)!r}: {exc}") from exc
     stats = engine.stats()
     print(f"wrote {args.output}  ({len(out)} samples at {fs} Hz, mode={stats.get('mode')})")
     if "notches_created" in stats:
