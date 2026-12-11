@@ -4,6 +4,15 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.15 — 2026-12-10
+
+CI runs on more than one Python and dependency set (issue #76). Library code and audio output unchanged.
+
+- `test` job is now a matrix: Python 3.10, 3.11, 3.12 and 3.13, plus one extra Python 3.10 row pinned to the lower bounds declared in `pyproject.toml` (`numpy==1.24.*`, `scipy==1.11.*`, `soundfile==0.12.*`). Before, CI ran only Python 3.12 with the newest packages.
+- New `test-numba` job (Python 3.12, `pip install -e ".[dev,fast]"`) that asserts `nullyn._accel.HAS_NUMBA` and runs the suite with the numba kernels active. Before, CI never ran the numba path, which is the default notch path on a laptop with `nullyn[fast]`.
+- Checked locally before pushing, with the 0.4.14 suite (132 tests): Python 3.10 with numpy 1.24.4 / scipy 1.11.4: 126 passed, 6 skipped (the 5 NumPy-2 FFT-buffer tests and the numba test; numba not installed); Python 3.10 with numpy 2.2.6 / scipy 1.15.3: 131 passed, 1 skipped (numba); Python 3.11 with numpy 2.4.6 / scipy 1.17.1 and numba: 132 passed; Python 3.13: 132 passed. No compatibility fix was needed.
+- The `bench` job is unchanged (Python 3.12).
+
 ## 0.4.14 — 2026-12-10
 
 Persistent FFT buffers in the canceller (issue #75). Audio output is byte-identical to 0.4.13.
