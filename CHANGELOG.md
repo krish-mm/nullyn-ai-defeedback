@@ -4,6 +4,15 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.19 — 2026-12-11
+
+`scripts/record_session.py`: channel validation, honest docstring, closed log file, tests (issue #84). No change to the engine or the audio path.
+
+- `--mic-channel`, `--ref-channel` and `--output-channel` below 1 are rejected before any device is opened, with the same message as `nullyn rt` (before, 0 became index -1 and silently used the last channel). `--samplerate` must be positive.
+- The docstring no longer points at the README results table removed in 0.4.10 and now says what the CSV `latency_ms` column is: the compute time of one audio callback, not round-trip latency through the interface and the room.
+- The CSV file is closed when the stream cannot be opened (it was left open).
+- New `tests/test_record_session.py` (14 cases) with an in-process fake `sounddevice`: CSV header, `start`/`stop` rows and the start note, stream arguments, the `g`/`h`/`c`/`m`/`q` commands and an unknown command, EOF on stdin, sparse `callback` rows with compute time and block budget, an `xrun` row from a status flag, a side-chain `howl_on` row at the tone frequency, closed-loop with a reference channel, channel validation, and the file being closed after a stream error.
+
 ## 0.4.18 — 2026-12-11
 
 `nullyn process` fails cleanly and no longer truncates the output to a short reference (issue #83). Engine and audio output unchanged for valid equal-length inputs.
