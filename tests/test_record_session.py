@@ -137,10 +137,15 @@ def test_eof_on_stdin_stops_cleanly(run):
 def test_callback_rows_are_sparse_and_carry_compute_time(run):
     rc, rows, sd, out = run(n_blocks=120)
     cb = [r for r in rows if r["event"] == "callback"]
-    assert len(cb) == 2  # every 50th callback (blocks 50 and 100)
+    budget = 1000.0 * 128 / FS
+    # Every 50th callback is logged (blocks 50 and 100); any other row must be
+    # an overrun (> 90% of the block budget), which a loaded machine or a
+    # coverage run can produce, so the count is not pinned to exactly 2.
+    assert len(cb) >= 2
+    assert sum(float(r["latency_ms"]) <= 0.9 * budget for r in cb) <= 2
     for r in cb:
         assert float(r["latency_ms"]) > 0
-        assert r["block_budget_ms"] == f"{1000.0 * 128 / FS:.3f}"
+        assert r["block_budget_ms"] == f"{budget:.3f}"
 
 
 def test_xrun_status_is_logged(run):

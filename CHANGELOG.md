@@ -4,6 +4,19 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.21 — 2026-12-11
+
+Tests for state paths that the 16 kHz quality-gate replay never runs (issue #89). No code change under `src/` apart from the version string; engine output is byte-identical.
+
+- New `tests/test_state_paths.py` (41 cases):
+  - `NotchBank` eviction when the bank is full and expiry compaction in `tick`: output matches an independent reference (one SciPy biquad per notch, filter state keyed by the notch, not its row) within 1e-12 over 400 hops, with 20+ evictions and 20+ expiries; the shallowest notch is the one evicted; a bank that expires every notch passes audio through.
+  - `SideChain` with mixed push sizes (1 sample up to three windows) at 8, 22.05, 44.1 and 96 kHz: every analysis window equals a naive sliding window exactly, including the ring wrap that only happens when the hop does not divide the window (44.1 kHz: 2,822 / 706); `reset()` gives the same frames as a fresh instance; an empty push changes nothing.
+  - `NullynEngine` with callback sizes that change on every call (1 sample to 9,000) at 16 and 48 kHz equals the v0.4.4 concatenating FIFO exactly; the output stash grows without reordering; notch and closed-loop modes run at 22.05, 44.1 and 96 kHz with finite output.
+  - Argument handling: `(N, 1)` blocks accepted, other shapes rejected, `fifo_delay_samples` rejects non-positive sizes, `v0.1` detector aliases, unknown detector, closed loop without the canceller, the `ImportError` message, model and classic-config loading from a path, unknown model name.
+  - `run_demo` WAV output and printout, `nullyn demo` exit codes, `python -m nullyn --help`.
+- `tests/test_record_session.py`: the sparse-callback test no longer pins exactly two rows; rows beyond the every-50th sample must be overruns (> 90 % of the block budget), which a loaded machine or a coverage run can log. It failed once in a coverage run on the dev box.
+- Line coverage (pytest-cov, NumPy 2.5): total 92 % -> 97 %; engine 89 -> 98, features 89 -> 97, filters 91 -> 100, models 88 -> 100, demo 87 -> 97, cli 98 -> 99, `__main__` 0 -> 100. Suite 174 -> 215 tests.
+
 ## 0.4.20 — 2026-12-11
 
 Side chain and LPC/LTP update: scratch buffers for the temporaries (issue #82). Output is bit-identical.
