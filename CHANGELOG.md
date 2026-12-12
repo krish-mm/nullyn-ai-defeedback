@@ -4,6 +4,18 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.22 — 2026-12-12
+
+Tests for the real-time process hints and the closed-loop canceller branches no test ran (issue #92). Nothing under `src/` changes except the version string. Engine output is byte-identical.
+
+- New `tests/test_afc_rt_branches.py` (30 cases):
+  - `rt.apply_gc_freeze` calls `gc.collect()` then `gc.freeze()` and really freezes (undone with `gc.unfreeze()`). `rt.apply_thread_priority_hint` returns True when `os.nice(-10)` is accepted, and False on `PermissionError`, on `OSError`, or when `os.nice` doesn't exist (Windows).
+  - `afc._numpy_has_fft_out` parses `2.x` / `3.x` as True, and `1.x` or a version it can't parse as False.
+  - `ClosedLoopAFC._adapt` leaves `W` and the FIR state alone with `adapt=False` or `mu=0`. With `pem=False` the update matches the update formula written out in NumPy (within 1e-12) and equals the PEM update with an identity prewhitener. Without PEM, `push_ref` feeds the power normaliser from the raw reference. It rejects blocks of the wrong length.
+  - Tracking: a path change scales only the fast filter by `leak_on_change`, and a leak of 0 or 1 is ignored. `mu_fast_now` goes back to `mu_fast` when the change hang ends. After `copy_fast_after` wins the fast filter and its FIR state are copied into the slow filter as separate arrays, but not before.
+  - A residual history of the wrong length is zero-padded or trimmed back to the LPC window. A Levinson failure keeps the previous LPC polynomial.
+- Line coverage (pytest-cov, NumPy 2.5): `rt.py` 90 % -> 100 %, `closedloop/afc.py` 96 % -> 100 %, total 97 % -> 98 %. The suite goes from 215 to 245 tests.
+
 ## 0.4.21 — 2026-12-11
 
 Tests for state paths that the 16 kHz quality-gate replay never runs (issue #89). No code change under `src/` apart from the version string; engine output is byte-identical.
