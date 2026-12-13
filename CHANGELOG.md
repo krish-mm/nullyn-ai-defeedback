@@ -4,6 +4,14 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.23 — 2026-12-13
+
+`SideChain.analyze` updates the peak mask, the peak run lengths, the birth flux and the long-term average spectrum in place (issue #94). Engine output is byte-identical.
+
+- `src/nullyn/features.py`: the peak mask is built with `np.greater` / `np.greater_equal` / `np.logical_and` into the frame's history row. `run` and `birth_flux` are filled with `np.copyto(..., where=)` and `np.add(..., where=)` instead of nested `np.where`. `avg` is updated as `avg *= 0.94; avg += 0.06 * P`, the same two products and one add. `run`, `birth_flux` and `avg` stay the same arrays for the life of the object. There are four new boolean scratch buffers of `nb` entries each.
+- tracemalloc peak of one `analyze` call (seeded tone + noise, 249 frames): 48 kHz median 72.8 -> 14.5 KiB, 16 kHz median 30.8 -> 14.5 KiB. What remains is the per-candidate feature arrays.
+- New `tests/test_analyze_inplace.py` (10 cases): compares against the 0.4.22 expressions at 16, 44.1 and 48 kHz with random push sizes, and checks the candidates, `run`, `birth_flux`, `avg`, `pk_hist` and `fr_hist` bit for bit. Also checks that the state arrays are updated in place, that the first frame after `reset()` copies the spectrum into `avg`, and that the allocation bound holds. The suite goes from 245 to 255 tests.
+
 ## 0.4.22 — 2026-12-12
 
 Tests for the real-time process hints and the closed-loop canceller branches no test ran (issue #92). Nothing under `src/` changes except the version string. Engine output is byte-identical.

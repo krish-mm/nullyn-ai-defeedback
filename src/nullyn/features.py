@@ -86,6 +86,12 @@ class SideChain:
         self._Pbuf = np.empty(self.nb)
         self._tmp = np.empty(self.nb)
         self._Xbuf = np.empty(self.nb, dtype=complex) if _FFT_OUT else None
+        # Scratch for the peak mask and run tracking (issue #94): run,
+        # birth_flux and avg are updated in place instead of being rebuilt.
+        self._ge = np.empty(self.nb, dtype=bool)
+        self._cont_prev = np.empty(self.nb, dtype=bool)
+        self._born = np.empty(self.nb, dtype=bool)
+        self._cont = np.empty(self.nb, dtype=bool)
 
     def reset(self):
         self.buf[:] = 0
@@ -207,7 +213,11 @@ class SideChain:
         # allocating fresh arrays and copying them in.
         is_pk = self.pk_hist[i]
         is_pk[:] = False
-        is_pk[lo:hi + 1] = (seg[1:-1] > seg[:-2]) & (seg[1:-1] >= seg[2:])
+        mid = is_pk[lo:hi + 1]
+        ge = self._ge[:mid.size]
+        np.greater(seg[1:-1], seg[:-2], out=mid)
+        np.greater_equal(seg[1:-1], seg[2:], out=ge)
+        np.logical_and(mid, ge, out=mid)
         d = self.fr_hist[i]
         d[:] = 0.0
         k = np.nonzero(is_pk)[0]
@@ -218,12 +228,26 @@ class SideChain:
         prev_pk = self.pk_hist[(self.t - 1) % HIST]
         near_prev = self._neighbors_or(prev_pk)
         prev_run = self._neighbors_max(self.run, self._pad_int, self._prev_run)
-        newrun = np.where(is_pk & near_prev, prev_run + 1, np.where(is_pk, 1, 0))
-        born = is_pk & (newrun == 1)
-        cont = is_pk & ~born
         bf = self._neighbors_max(self.birth_flux, self._pad_f, self._bf)
-        self.birth_flux = np.where(born, flux, np.where(cont, bf, 0.0))
-        self.run = newrun
+        # run = prev_run + 1 where a peak continues a neighbouring peak of the
+        # previous frame, 1 where a peak is new, 0 elsewhere. prev_run and bf
+        # are copies, so run and birth_flux can be overwritten in place.
+        run = self.run
+        cont_prev = self._cont_prev
+        np.logical_and(is_pk, near_prev, out=cont_prev)
+        run.fill(0)
+        np.copyto(run, 1, where=is_pk)
+        np.add(prev_run, 1, out=run, where=cont_prev)
+        born = self._born
+        np.equal(run, 1, out=born)
+        np.logical_and(born, is_pk, out=born)
+        cont = self._cont
+        np.logical_not(born, out=cont)
+        np.logical_and(cont, is_pk, out=cont)
+        bfl = self.birth_flux
+        bfl.fill(0.0)
+        np.copyto(bfl, bf, where=cont)
+        np.copyto(bfl, flux, where=born)
         pw = tmp[:hi - lo]
         np.divide(P[lo:hi], 10, out=pw)
         np.power(10, pw, out=pw)
@@ -237,7 +261,13 @@ class SideChain:
                 if P[kk] < meanP + 6:
                     continue
                 cands.append(self._features(kk, P, d[kk], meanP, maxP, flux, n_strong))
-        self.avg = 0.94 * self.avg + 0.06 * P if self.t else P.copy()
+        # avg = 0.94 * avg + 0.06 * P: the same two products and one add.
+        if self.t:
+            self.avg *= 0.94
+            np.multiply(P, 0.06, out=tmp)
+            self.avg += tmp
+        else:
+            np.copyto(self.avg, P)
         self.t += 1
         return cands
 
