@@ -39,7 +39,8 @@ def _std(x):
     """
     n = x.shape[0]
     d = x - x.sum() / n
-    return math.sqrt((d * d).sum() / n)
+    np.multiply(d, d, out=d)
+    return math.sqrt(d.sum() / n)
 
 
 FEATURE_NAMES = [
@@ -89,6 +90,15 @@ class SideChain:
         # Scratch for the peak mask and run tracking (issue #94): run,
         # birth_flux and avg are updated in place instead of being rebuilt.
         self._ge = np.empty(self.nb, dtype=bool)
+        # Scratch for the peak interpolation, and for _features: the last 8 history rows of 3 bins, the peak positions and the 10 bins around a
+        # candidate used for the peak-to-neighbour ratio.
+        self._s1 = np.empty(self.nb)
+        self._sb = np.empty(self.nb, dtype=bool)
+        self._h8 = np.empty((8, 3))
+        self._f8 = np.empty((8, 3))
+        self._p8 = np.empty((8, 3), dtype=bool)
+        self._fpos = np.empty(8)
+        self._neigh = np.empty(10)
         self._cont_prev = np.empty(self.nb, dtype=bool)
         self._born = np.empty(self.nb, dtype=bool)
         self._cont = np.empty(self.nb, dtype=bool)
@@ -222,9 +232,25 @@ class SideChain:
         d[:] = 0.0
         k = np.nonzero(is_pk)[0]
         if len(k):
+            # Parabolic peak interpolation, d = 0.5 * (a - c) / (a - 2 * b + c)
+            # where |den| > 1e-9 and 0 elsewhere, evaluated in place on short
+            # scratch arrays (same operations, same order).
+            m = len(k)
             a, b, c = P[k - 1], P[k], P[k + 1]
-            den = a - 2 * b + c
-            d[k] = np.where(np.abs(den) > 1e-9, 0.5 * (a - c) / den, 0.0)
+            den = self._s1[:m]
+            np.multiply(b, 2, out=den)
+            np.subtract(a, den, out=den)
+            np.add(den, c, out=den)
+            np.subtract(a, c, out=a)
+            np.multiply(a, 0.5, out=a)
+            np.divide(a, den, out=a)
+            small = self._sb[:m]
+            np.abs(den, out=den)
+            np.greater(den, 1e-9, out=small)
+            np.logical_not(small, out=small)
+            np.putmask(a, small, 0.0)
+            d[k] = a
+            del a, c
         prev_pk = self.pk_hist[(self.t - 1) % HIST]
         near_prev = self._neighbors_or(prev_pk)
         prev_run = self._neighbors_max(self.run, self._pad_int, self._prev_run)
@@ -255,8 +281,8 @@ class SideChain:
         maxP = np.max(P[lo:hi])
         cands = []
         if len(k):
-            order = k[np.argsort(P[k])[::-1]][:NCAND]
-            n_strong = int(np.sum(P[k] > meanP + 20))
+            order = k[np.argsort(b)[::-1]][:NCAND]
+            n_strong = int(np.sum(b > meanP + 20))
             for kk in order:
                 if P[kk] < meanP + 6:
                     continue
@@ -271,6 +297,16 @@ class SideChain:
         self.t += 1
         return cands
 
+    def _gather8(self, src, buf, newest, lo, hi):
+        """Rows newest, newest-1, ... (8 of them, wrapping) of src[:, lo:hi]."""
+        hi = min(hi, src.shape[1])
+        out = buf[:, :hi - lo]
+        n0 = min(newest + 1, 8)
+        out[:n0] = src[newest::-1][:n0, lo:hi]
+        if n0 < 8:
+            out[n0:] = src[:HIST - (8 - n0) - 1:-1, lo:hi]
+        return out
+
     def _features(self, k, P, dk, meanP, maxP, flux, n_strong):
         nb = self.nb
 
@@ -278,30 +314,43 @@ class SideChain:
             j = int(round(j))
             if j < 1 or j >= nb - 1:
                 return -120.0
-            return P[j - 1:j + 2].max()
+            return max(P[j - 1], P[j], P[j + 1])
 
-        neigh = np.concatenate((P[max(k - 8, 0):max(k - 3, 0)], P[k + 4:k + 9]))
-        pnpr = P[k] - 10 * np.log10(np.mean(10 ** (neigh / 10)) + 1e-12)
+        # neighbours k-8..k-4 and k+4..k+8, gathered into a scratch buffer
+        lo_n, hi_n = P[max(k - 8, 0):max(k - 3, 0)], P[k + 4:k + 9]
+        n1 = lo_n.shape[0]
+        neigh = self._neigh[:n1 + hi_n.shape[0]]
+        neigh[:n1] = lo_n
+        neigh[n1:] = hi_n
+        np.divide(neigh, 10, out=neigh)
+        np.power(10, neigh, out=neigh)
+        pnpr = P[k] - 10 * np.log10(np.mean(neigh) + 1e-12)
         kf = k + dk
         phpr = P[k] - max(lv(2 * kf), lv(3 * kf), lv(4 * kf))
         subhr = P[k] - lv(0.5 * kf)
-        # Last 8 frames (newest first), gathered once with fancy indexing.
-        idx = (self.t - _J8) % HIST
+        # Last 8 frames (newest first) of the 3 bins around the candidate,
+        # copied with two slices each (no fancy indexing, which allocates an
+        # iterator buffer per call).
         lo, hi = max(k - 1, 0), k + 2
-        loc = self.hist[idx, lo:hi].max(axis=1)
-        pk_rows = self.pk_hist[idx[:6], lo:hi]
+        newest = self.t % HIST
+        loc_rows = self._gather8(self.hist, self._h8, newest, lo, hi)
+        pk_rows = self._gather8(self.pk_hist, self._p8, newest, lo, hi)[:6]
+        loc = loc_rows.max(axis=1)
         has_pk = pk_rows.any(axis=1)
         ipmp = np.count_nonzero(has_pk[:5]) / 5.0
         # Least-squares slopes in closed form (same fit as np.polyfit(deg=1)).
         slope4 = float(_X4 @ loc[3::-1]) / _D4
         slope8 = float(_X8 @ loc[::-1]) / _D8
+        nfp = 0
         if has_pk.any():
-            rows = np.nonzero(has_pk)[0]
-            j = lo + np.argmax(pk_rows[rows], axis=1)
-            fpos = j + self.fr_hist[idx[rows], j]
-        else:
-            fpos = ()
-        fstd = _std(fpos) if len(fpos) > 1 else 1.0
+            fr_rows = self._gather8(self.fr_hist, self._f8, newest, lo, hi)
+            fpos = self._fpos
+            for r in np.flatnonzero(has_pk).tolist():
+                c = int(pk_rows[r].argmax())
+                fpos[nfp] = (lo + c) + fr_rows[r, c]
+                nfp += 1
+        fpos = self._fpos[:nfp]
+        fstd = _std(fpos) if nfp > 1 else 1.0
         amstd = _std(loc)
         thr = P[k] - 6
         l = k
