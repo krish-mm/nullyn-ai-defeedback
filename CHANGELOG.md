@@ -4,6 +4,14 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.24 — 2026-12-15
+
+`SideChain._features` and the peak interpolation in `SideChain.analyze` use scratch buffers instead of fancy indexing and temporary arrays (issue #96). Engine output is byte-identical.
+
+- `src/nullyn/features.py`: the last 8 history rows of the 3 bins around a candidate are copied with two slices each (new `_gather8`) instead of `hist[idx, lo:hi]`, `pk_hist[idx[:6], lo:hi]` and `fr_hist[idx[rows], j]`; NumPy advanced indexing allocates about 3.3 KiB of iterator buffer per call. The 10 neighbour bins for the peak-to-neighbour ratio are gathered into a scratch buffer and evaluated in place, `_std` squares in place, and `P[j-1:j+2].max()` became `max(P[j-1], P[j], P[j+1])`. In `analyze`, the parabolic interpolation runs in place on two scratch arrays of `nb` entries and `P[k]` is reused for the sort and `n_strong`. Same operations in the same order.
+- tracemalloc (seeded tone + noise, 249 frames): `_features` peak median 5.0 -> 2.1 KiB per candidate (48 and 16 kHz); `analyze` peak median 14.5 -> 10.0 KiB at both rates.
+- New `tests/test_features_scratch.py`: compares candidates bit for bit with the 0.4.23 `_features` and interpolation at 16, 44.1 and 48 kHz with random push sizes (history ring wraps), checks `_gather8` against fancy indexing at every ring position and at the spectrum edges, and bounds the allocation.
+
 ## 0.4.23 — 2026-12-13
 
 `SideChain.analyze` updates the peak mask, the peak run lengths, the birth flux and the long-term average spectrum in place (issue #94). Engine output is byte-identical.
