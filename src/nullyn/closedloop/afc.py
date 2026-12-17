@@ -224,8 +224,17 @@ class ClosedLoopAFC:
                 self.inner.need = self._need0
         self.bank = self.inner.bank if self.inner is not None else _NoBank()
         if self._ltp_use_fft:
-            self._ltp_cur_rev = np.empty(self.corr_len, dtype=np.float64)
+            # Zero-padded FFT inputs kept for the life of the object: scipy.fft
+            # then does not copy and pad them on every call (issue #98). Only
+            # the first len(seg) / corr_len samples are ever written, so the
+            # padding stays zero.
+            nf = self._ltp_fft_n
+            self._ltp_seg_pad = np.zeros(nf, dtype=np.float64)
+            self._ltp_cur_pad = np.zeros(nf, dtype=np.float64)
+            self._ltp_cur_rev = self._ltp_cur_pad[:self.corr_len]
         else:
+            self._ltp_seg_pad = None
+            self._ltp_cur_pad = None
             self._ltp_cur_rev = None
 
     def stats(self):
@@ -478,7 +487,14 @@ class ClosedLoopAFC:
                     self.W = self.W_fast.copy()
                     self.eh_w = self.eh_w_fast.copy()
                     self.fast_wins = 0
-            self.eh = np.concatenate([self.eh[B:], e]) if self.win >= B else e[-self.win:]
+            eh = self.eh
+            if self.win >= B and len(eh) == self.win:
+                # Shift in place: NumPy copies overlapping slices like memmove,
+                # so no new window-sized array per block (issue #98).
+                eh[:-B] = eh[B:]
+                eh[-B:] = e
+            else:
+                self.eh = np.concatenate([eh[B:], e]) if self.win >= B else e[-self.win:]
             if len(self.eh) > self.win:
                 self.eh = self.eh[-self.win:]
             if len(self.eh) < self.win:
@@ -496,8 +512,22 @@ class ClosedLoopAFC:
         if not self._ltp_use_fft:
             return np.correlate(seg, cur, "valid")
         nf = self._ltp_fft_n
+        ns, nc = len(seg), len(cur)
+        if ns > nf or nc != self.corr_len:
+            # Not a shape _update_lpc produces: the 0.4.24 expression as is.
+            y = _sfft.irfft(_sfft.rfft(seg, nf) * _sfft.rfft(cur[::-1], nf), nf)
+            return y[nc - 1:ns]
+        # Same transforms as rfft(seg, nf) * rfft(cur[::-1], nf): the inputs
+        # are written into zero-padded buffers, so scipy.fft gets the exact
+        # same nf samples without allocating its own padded copy, and the
+        # product is formed in place (issue #98).
+        sp = self._ltp_seg_pad
+        sp[:ns] = seg
+        sp[ns:] = 0.0
         np.copyto(self._ltp_cur_rev, cur[::-1])
-        y = _sfft.irfft(_sfft.rfft(seg, nf) * _sfft.rfft(self._ltp_cur_rev, nf), nf)
+        X = _sfft.rfft(sp)
+        X *= _sfft.rfft(self._ltp_cur_pad)
+        y = _sfft.irfft(X, nf)
         return y[len(cur) - 1:len(seg)]
 
     def _update_lpc(self):
@@ -522,11 +552,19 @@ class ClosedLoopAFC:
             Af = self.A
             casc = None
             if self.ltp:
-                res = np.convolve(self.eh, self.A, "valid")
-                cur = res[-self.corr_len:]
                 left = self.corr_len + self.lag_max
                 right = self.lag_min
-                if len(res) > left:
+                # Only the last ``left`` residual samples are used (when the
+                # full "valid" output is longer than ``left``). Each output
+                # sample is the same dot product, so convolving just the tail
+                # gives the same values (issue #98).
+                n_full = len(self.eh) - len(self.A) + 1
+                if n_full > left:
+                    res = np.convolve(self.eh[-(left + len(self.A) - 1):], self.A, "valid")
+                else:
+                    res = np.convolve(self.eh, self.A, "valid")
+                cur = res[-self.corr_len:]
+                if n_full > left:
                     seg = res[-left:-right]
                     c = self._correlate_valid(seg, cur)[::-1]
                     # sq[0] stays 0.0; sq[1:] is the running sum of seg ** 2.

@@ -4,6 +4,14 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.25 — 2026-12-17
+
+`ClosedLoopAFC` shifts the LPC residual history in place and `_update_lpc` makes fewer temporaries (issue #98). Engine output is byte-identical.
+
+- `src/nullyn/closedloop/afc.py`: `process()` shifts `eh` in place (`eh[:-B] = eh[B:]; eh[-B:] = e`) instead of building a new window-sized array with `np.concatenate` every block (24 KiB at 48 kHz). `_update_lpc` convolves only the last `corr_len + lag_max + ord` history samples, the only residual samples the long-term predictor uses; each output sample is the same dot product. The 48/44.1/96 kHz FFT correlation writes its inputs into two zero-padded buffers kept on the object (so `scipy.fft` doesn't make its own padded copies) and multiplies the spectra in place. Same transforms, same operations. Shapes `_update_lpc` never produces fall back to the 0.4.24 expression.
+- tracemalloc (`NullynEngine` closed loop, seeded noise, 400 blocks after 300 warm-up): `_update_lpc` peak 82.1 -> 53.3 KiB at 48 kHz and 19.1 -> 15.6 KiB at 16 kHz; whole-block peak median 37.4 -> 30.4 KiB and max 95.4 -> 66.5 KiB at 48 kHz, median 13.4 -> 11.5 KiB and max 24.1 -> 20.8 KiB at 16 kHz. Persistent arrays grow by the two padded buffers: 4.875 -> 4.907 MB at 48 kHz, 1.648 MB unchanged at 16 kHz.
+- New `tests/test_lpc_history_inplace.py` (21 cases): `_update_lpc` and `_correlate_valid` against the 0.4.24 code bit for bit at 16, 44.1, 48 and 96 kHz (voiced frames, so the long-term predictor and the sparse cascade run), the short-window path, `eh` updated in place and equal to the concatenated history every block, whole-canceller output equal to the 0.4.24 methods, padded buffers staying zero, and allocation bounds for `_update_lpc` and for whole blocks (the whole-block bound is skipped on NumPy 1.x, where the adaptive filter FFTs cannot write into preallocated buffers). The suite goes from 327 to 348 tests.
+
 ## 0.4.24 — 2026-12-15
 
 `SideChain._features` and the peak interpolation in `SideChain.analyze` use scratch buffers instead of fancy indexing and temporary arrays (issue #96). Engine output is byte-identical.
