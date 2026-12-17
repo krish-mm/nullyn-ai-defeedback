@@ -210,6 +210,8 @@ def test_update_lpc_allocation_bound_48k():
     assert min(peaks) < 64 * 1024, peaks
 
 
+@pytest.mark.skipif(not afc_mod._FFT_OUT, reason="numpy.fft out= needs NumPy 2.0: "
+                    "with NumPy 1.x the adaptive filter's FFTs allocate ~100 KiB per block")
 @pytest.mark.parametrize("fs, bound_kib", [(48000, 80), (16000, 24)])
 def test_process_block_allocation_bound(fs, bound_kib):
     # Whole-block allocation peak, LPC blocks included (every 4th block).
