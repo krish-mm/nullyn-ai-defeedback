@@ -140,6 +140,7 @@ class ClosedLoopAFC:
         self._ltp_sq = np.zeros(seg_len + 1)
         self._ltp_den = np.empty(seg_len + 1 - self.corr_len)
         self._fft_out = _FFT_OUT
+        K = self.B + 1
         if self._fft_out:
             # Persistent FFT buffers (issue #75): irfft output (second half
             # zeroed for the zero-padded rfft), rfft output, the (P, K)
@@ -148,6 +149,18 @@ class ClosedLoopAFC:
             self._R_buf = np.empty((self.P, self.B + 1), dtype=complex)
             self._prod = np.empty((self.P, self.B + 1), dtype=complex)
             self._yacc = np.empty(self.B + 1, dtype=complex)
+            # One length-2B rfft each (issue #100). push_ref reuses _rfft_buf
+            # for the raw and prewhitened reference; _adapt writes the error
+            # spectrum into _E_buf. Both calls copy the result out before the
+            # buffer is reused. NumPy 1.x has no out= and keeps allocating.
+            self._rfft_buf = np.empty(K, dtype=complex)
+            self._E_buf = np.empty(K, dtype=complex)
+        # Clipped reference, |X|^2 and the NLMS normaliser (issue #100).
+        # Allocated for the life of the object, like _pad_x; reset() does not
+        # rebuild them. Each is overwritten before it is read.
+        self._clip_buf = np.empty(self.B)
+        self._pwr_buf = np.empty(K)
+        self._nrm = np.empty(K)
         self._db_cache = {}
         self.out_fs = out_fs
         self.ref_fs = ref_fs
@@ -286,6 +299,11 @@ class ClosedLoopAFC:
 
         Computed once per block instead of once per filter (v0.3.2 computed
         them twice with identical inputs).
+
+        Returns the persistent ``_cXs`` and ``_nrm`` buffers. Callers must not
+        write into them or keep them across a later ``_adapt_shared``: the
+        next block overwrites both. ``process`` passes the pair straight into
+        the two ``_adapt`` calls, which only read it.
         """
         Xs = self.Xw if self.pem else self.X
         if getattr(self, "_cXs", None) is None or self._cXs.shape != Xs.shape:
@@ -294,9 +312,13 @@ class ClosedLoopAFC:
             self._cXs = np.empty_like(Xs)
             self._G = np.empty_like(Xs)
         np.conjugate(Xs, out=self._cXs)
-        nrm = np.sum(self.Xp, axis=0)
-        nrm = nrm + self.delta_rel * np.mean(nrm) + 1e-12
-        return self._cXs, nrm
+        # ``nrm + delta_rel * mean(nrm) + 1e-12``, left to right. The mean
+        # term is added first and 1e-12 second, the same float64 order as the
+        # allocating expression (issue #100).
+        np.sum(self.Xp, axis=0, out=self._nrm)
+        self._nrm += self.delta_rel * np.mean(self._nrm)
+        self._nrm += 1e-12
+        return self._cXs, self._nrm
 
     def _adapt(self, W, mu, e, fir_state, shared=None):
         """Gradient-constrained PEM (or plain) NLMS update of W, in place.
@@ -314,7 +336,10 @@ class ClosedLoopAFC:
             ew = e
         pad = self._pad_e
         pad[B:] = ew
-        E = np.fft.rfft(pad)
+        if self._fft_out:
+            E = np.fft.rfft(pad, out=self._E_buf)
+        else:
+            E = np.fft.rfft(pad)
         cXs, nrm = shared if shared is not None else self._adapt_shared()
         vt = self._vt
         np.divide(E, nrm, out=vt[0])
@@ -596,21 +621,40 @@ class ClosedLoopAFC:
         B = self.B
         if len(m) != B:
             raise ValueError(f"ClosedLoopAFC.push_ref expects a block of {B} samples, got {len(m)}")
-        m = np.clip(m, -self.ref_fs, self.ref_fs)
+        # Clip before px or self.prev is touched, so a caller view of either
+        # is still the input while it is read. self.prev stays its own buffer
+        # (never a view of px): the previous block is copied into px[:B]
+        # first, and only then replaced. The prewhitened FFT below reuses px
+        # and must not corrupt self.prev (issue #100).
+        np.clip(m, -self.ref_fs, self.ref_fs, out=self._clip_buf)
         px = self._pad_x
         px[:B] = self.prev
-        px[B:] = m
-        self._hx, self.X = _ring_push(self._Xr, self._hx, self.P, np.fft.rfft(px))
-        self.prev = m
+        px[B:] = self._clip_buf
+        np.copyto(self.prev, self._clip_buf)
+        if self._fft_out:
+            spec = np.fft.rfft(px, out=self._rfft_buf)
+        else:
+            spec = np.fft.rfft(px)
+        self._hx, self.X = _ring_push(self._Xr, self._hx, self.P, spec)
         if self.pem:
-            mw, self.mh_w = self._fir(m, self.mh_w)
+            mw, self.mh_w = self._fir(self.prev, self.mh_w)
             px[:B] = self.prevw
             px[B:] = mw
-            self._hxw, self.Xw = _ring_push(self._Xwr, self._hxw, self.P, np.fft.rfft(px))
+            if self._fft_out:
+                spec = np.fft.rfft(px, out=self._rfft_buf)
+            else:
+                spec = np.fft.rfft(px)
+            self._hxw, self.Xw = _ring_push(self._Xwr, self._hxw, self.P, spec)
             self.prevw = mw
             src = self.Xw[0]
         else:
             src = self.X[0]
-        self._hxp, self.Xp = _ring_push(self._Xpr, self._hxp, self.P, np.abs(src) ** 2)
+        # ``np.abs(src) ** 2`` via abs then square, same float64 values. The
+        # ring copies the row before the buffer is reused for the probe power.
+        np.abs(src, out=self._pwr_buf)
+        np.square(self._pwr_buf, out=self._pwr_buf)
+        self._hxp, self.Xp = _ring_push(self._Xpr, self._hxp, self.P, self._pwr_buf)
         if self.n_probe and self.kt <= self.n_probe:
-            self._hxp0, self.Xp0 = _ring_push(self._Xp0r, self._hxp0, self.P, np.abs(self.X[0]) ** 2)
+            np.abs(self.X[0], out=self._pwr_buf)
+            np.square(self._pwr_buf, out=self._pwr_buf)
+            self._hxp0, self.Xp0 = _ring_push(self._Xp0r, self._hxp0, self.P, self._pwr_buf)
