@@ -161,6 +161,21 @@ class ClosedLoopAFC:
         self._clip_buf = np.empty(self.B)
         self._pwr_buf = np.empty(K)
         self._nrm = np.empty(K)
+        # Scratch for _fir and _update_lpc (issue #102). Allocated for the
+        # life of the object; reset() rebuilds mh_w / eh_w / eh_w_fast as
+        # independent arrays and leaves these buffers in place.
+        self._fir_st_len = self.SMAX
+        self._fir_z = np.empty(self._fir_st_len + self.B)
+        self._lpc_rr = np.empty(self.ord + 1, dtype=np.float64)
+        if self.ltp:
+            n_den = len(self._ltp_den)
+            self._ltp_sc = np.empty(n_den, dtype=np.float64)
+            self._ltp_le = np.empty(n_den, dtype=bool)
+            self._ltp_lt = np.empty(self.lag_max + 1, dtype=np.float64)
+        else:
+            self._ltp_sc = None
+            self._ltp_le = None
+            self._ltp_lt = None
         self._db_cache = {}
         self.out_fs = out_fs
         self.ref_fs = ref_fs
@@ -208,6 +223,8 @@ class ClosedLoopAFC:
         self.prevw = np.zeros(B)
         self.A = np.r_[1.0, np.zeros(self.ord)]
         self.eh = np.zeros(self.win)
+        # Independent FIR memories: _fir shifts each state in place, so
+        # mh_w, eh_w and eh_w_fast must never alias each other or _fir_z.
         self.eh_w = np.zeros(self.SMAX)
         self.eh_w_fast = np.zeros(self.SMAX)
         self.mh_w = np.zeros(self.SMAX)
@@ -270,9 +287,22 @@ class ClosedLoopAFC:
         return hit[1]
 
     def _fir(self, x, st):
-        z = np.concatenate([st, x])
         n = len(self.Af) - 1
         casc = self._casc
+        L = len(st)
+        B = len(x)
+        # Standard block: reuse _fir_z instead of np.concatenate, then shift
+        # st in place. concatenate allocated (len(st)+B) and the returned
+        # view kept that array alive (issue #102). Other shapes keep the
+        # 0.4.26 concatenate path.
+        inplace = (L == self._fir_st_len and B == self.B
+                   and self._fir_st_len >= self.B)
+        if inplace:
+            z = self._fir_z
+            z[:L] = st
+            z[L:] = x
+        else:
+            z = np.concatenate([st, x])
         if casc is not None:
             # A_f = A * (1 - b z^-T): apply the short LPC FIR, then the 2-tap
             # pitch predictor (issue #22). Only used for long lags, where it
@@ -282,6 +312,10 @@ class ClosedLoopAFC:
             y = r[T:] - b * r[:len(x)]
         else:
             y = np.convolve(z[len(st) - n:], self.Af, "valid")
+        if inplace:
+            st[:-self.B] = st[self.B:]
+            st[-self.B:] = x
+            return y, st
         return y, z[-len(st):]
 
     def _yhat(self, W):
@@ -561,9 +595,11 @@ class ClosedLoopAFC:
         # 2*len(w)-1 lags (O(len(w)^2)); these p+1 dot products are O(len(w)*p)
         # and give the same values (each lag is the same dot product).
         n = len(w)
-        rr = np.array([np.dot(w[:n - k], w[k:]) for k in range(self.ord + 1)])
+        rr = self._lpc_rr
+        for k in range(self.ord + 1):
+            rr[k] = np.dot(w[:n - k], w[k:])
         if rr[0] > 1e-12:
-            rr = rr * self._lag_win
+            rr *= self._lag_win
             rr[0] *= 1.0001
             try:
                 # SciPy's Levinson (solve_toeplitz), not the numba kernel:
@@ -600,13 +636,33 @@ class ClosedLoopAFC:
                     den += 1e-12
                     n = min(len(c), len(den))
                     c, den = c[:n], den[:n]
-                    sc_ = np.where(c > 0, c * c / den, 0.0)
+                    m = n
+                    sc_buf = self._ltp_sc
+                    le_buf = self._ltp_le
+                    if (sc_buf is not None and le_buf is not None
+                            and m <= len(sc_buf) and m <= len(le_buf)):
+                        # Same values as np.where(c > 0, c * c / den, 0.0):
+                        # square, divide, then zero lags whose correlation
+                        # is not strictly positive.
+                        sc_ = sc_buf[:m]
+                        np.multiply(c, c, out=sc_)
+                        np.divide(sc_, den, out=sc_)
+                        le = le_buf[:m]
+                        np.less_equal(c, 0.0, out=le)
+                        sc_[le] = 0.0
+                    else:
+                        sc_ = np.where(c > 0, c * c / den, 0.0)
                     j = int(np.argmax(sc_))
                     best = float(sc_[j])
                     T = self.lag_min + j
                     bt = float(c[j] / den[j])
                     if T and best / (np.dot(cur, cur) + 1e-12) > 0.2:
-                        lt = np.zeros(T + 1)
+                        lt_buf = self._ltp_lt
+                        if lt_buf is not None and T < len(lt_buf):
+                            lt = lt_buf[:T + 1]
+                            lt.fill(0.0)
+                        else:
+                            lt = np.zeros(T + 1)
                         lt[0] = 1.0
                         lt[T] = -min(bt, 1.0)
                         Af = np.convolve(self.A, lt)

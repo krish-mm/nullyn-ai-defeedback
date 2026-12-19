@@ -4,6 +4,15 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.27 — 2026-12-19
+
+`ClosedLoopAFC._fir` and `_update_lpc` reuse persistent scratch buffers instead of allocating a concatenated FIR input, the LPC autocorrelation, the pitch-score array and the pitch-predictor tap on every call (issue #102). Engine output is byte-identical.
+
+- `src/nullyn/closedloop/afc.py`: `_fir` copies the standard-length state and block into `_fir_z`, runs the same `np.convolve` (dense or cascade), and shifts the state in place (`st[:-B] = st[B:]; st[-B:] = x`). Other `st` / `x` shapes, and `len(st) < B`, keep the 0.4.26 `np.concatenate` path. `mh_w`, `eh_w` and `eh_w_fast` stay independent arrays; `reset()` rebuilds them and leaves `_fir_z` in place. `_update_lpc` fills `_lpc_rr` with the same lag dots, then `rr *= _lag_win` and `rr[0] *= 1.0001`. The pitch score is `c*c/den` with non-positive correlations zeroed, matching `np.where(c > 0, c * c / den, 0.0)`. The 2-tap predictor writes into `_ltp_lt[:T+1]`. Undersized scratch falls back to the 0.4.26 expressions.
+- tracemalloc (Python 3.12.3, NumPy 2.5.5, SciPy 1.18.1). One `_fir` call 11.35 -> 2.04 KiB at 48 kHz and 4.35 -> 1.04 KiB at 16 kHz. `_update_lpc` peak 53.44 -> 53.00 KiB at 48 kHz (the `scipy.fft` correlation is still the peak) and 15.31 -> 11.16 KiB at 16 kHz. `NullynEngine.process` (one closed-loop block, seeded noise) median 25.65 -> 16.20 KiB and max 64.87 -> 64.59 KiB at 48 kHz, median 9.79 -> 6.34 KiB and max 20.14 -> 16.16 KiB at 16 kHz. The new buffers are 24,865 bytes at 48 kHz and 8,561 bytes at 16 kHz.
+- `bench_latency.py` (seed 20261126, 8 s, this box) alloc peak per block, median / max, KiB: closed loop 48 kHz 25.65 / 68.25 -> 16.82 / 64.58, closed loop 16 kHz 9.79 / 20.08 -> 7.71 / 17.91, notch 48 kHz 5.37 / 14.01 -> 5.37 / 14.02. One timing pair (median / p95 / p99, ms): closed loop 48 kHz 0.667 / 1.495 / 1.552 -> 0.677 / 1.539 / 1.625, 16 kHz 0.353 / 1.006 / 1.056 -> 0.348 / 0.983 / 1.023, notch 0.079 / 0.661 / 0.852 -> 0.072 / 0.610 / 0.686. That spread is run-to-run noise; the allocation drop is the change.
+- New `tests/test_afc_fir_lpc_scratch.py` (32 cases): `_fir` and `_update_lpc` against the 0.4.26 expressions bit for bit at 16 and 48 kHz, dense and cascade paths, tracking on and off, LTP on and off, non-standard `_fir` fallbacks, undersized LPC scratch fallbacks, `mh_w` / `eh_w` / `eh_w_fast` independence after `copy_fast_after`, repeated blocks and `reset()`, and allocation checks that compare against the 0.4.26 methods rather than a fixed KiB ceiling. The suite goes from 392 to 424 tests.
+
 ## 0.4.26 — 2026-12-18
 
 `ClosedLoopAFC.push_ref`, `_adapt_shared` and `_adapt` reuse persistent scratch buffers instead of allocating a clipped reference, real FFTs, a power spectrum and the NLMS normaliser on every block (issue #100). Engine output is byte-identical.
