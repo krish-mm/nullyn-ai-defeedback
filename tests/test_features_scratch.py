@@ -93,19 +93,35 @@ def test_scratch_features_match_legacy(fs, seed):
 
 
 @pytest.mark.parametrize("newest", range(HIST))
-def test_gather8_matches_fancy_indexing_for_every_ring_position(newest):
+def test_history_window_matches_fancy_indexing_for_every_ring_position(newest):
+    """Issue #104 replaced _gather8 with a scalar scan; the 8-row window is the same."""
     sc = SideChain(16000)
     rng = np.random.default_rng(newest)
     sc.hist[:] = rng.standard_normal(sc.hist.shape)
     sc.fr_hist[:] = rng.standard_normal(sc.fr_hist.shape)
     sc.pk_hist[:] = rng.random(sc.pk_hist.shape) < 0.3
+    sc.t = newest
     idx = (newest - np.arange(8)) % HIST
-    for src, buf in ((sc.hist, sc._h8), (sc.pk_hist, sc._p8), (sc.fr_hist, sc._f8)):
-        for lo, hi in ((0, 2), (5, 8), (sc.nb - 3, sc.nb), (sc.nb - 2, sc.nb + 1)):
-            got = sc._gather8(src, buf, newest, lo, hi)
-            want = src[idx, lo:hi]
-            assert got.shape == want.shape
-            assert got.tobytes() == want.tobytes()
+    P = rng.standard_normal(sc.nb)
+    for k in (0, 1, 5, sc.nb - 3, sc.nb - 2, sc.nb - 1):
+        lo, hi = max(k - 1, 0), min(k + 2, sc.nb)
+        loc = sc.hist[idx, lo:hi].max(axis=1)
+        pk_rows = sc.pk_hist[idx[:6], lo:hi]
+        has_pk = pk_rows.any(axis=1)
+        got = sc._features(k, P, 0.0, float(P.mean()), float(P.max()), 0.1, 1)
+        assert got["x"][4] == np.count_nonzero(has_pk[:5]) / 5.0
+        # slope8 / amstd are functions of loc; rebuild them the 0.4.27 way
+        slope8 = float(feat_mod._X8 @ loc[::-1]) / feat_mod._D8
+        assert got["x"][6] == slope8
+        nfp_pos = []
+        if has_pk.any():
+            rows = np.nonzero(has_pk)[0]
+            j = lo + np.argmax(pk_rows[rows], axis=1)
+            nfp_pos = j + sc.fr_hist[idx[rows], j]
+        fstd = _legacy_std(nfp_pos) if len(nfp_pos) > 1 else 1.0
+        amstd = _legacy_std(loc)
+        assert got["x"][7] == fstd
+        assert got["x"][8] == amstd
 
 
 @pytest.mark.skipif(not feat_mod._FFT_OUT, reason="numpy.fft out= needs NumPy 2.0")
