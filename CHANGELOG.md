@@ -4,6 +4,14 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.28 — 2026-12-20
+
+`SideChain._features` scans the 8-frame history window in Python and `SideChain.analyze` gathers peak neighbours into persistent buffers (issue #104). Engine output is byte-identical.
+
+- `src/nullyn/features.py`: each candidate reads the last 8 history rows of the bins around `k` (newest first, wrapping modulo `HIST`) without the three `_gather8` copies, `max(axis=1)`, `any(axis=1)`, `flatnonzero` or per-row `argmax`. `loc`, `ipmp`, `fpos`, `slope4`, `slope8`, `fstd` and `amstd` use the same float64 operations as 0.4.27, including NumPy's pairwise sums for the length-8 `np.std` of `loc`. The neighbour mean matches `np.mean`; `np.log10` and `np.log2` stay, because `math.log10` / `math.log2` are not bit-identical. The per-call `lv` closure is a module function. `_h8`, `_f8`, `_p8` and `_gather8` are gone. Peak interpolation writes `P[k-1]`, `P[k]` and `P[k+1]` with `np.take` into `_pa` / `_pb` / `_pc`. The top `NCAND` peaks are the last `NCAND` entries of `np.argsort(b)` walked in reverse, the same permutation and the same unstable tie order as `k[np.argsort(b)[::-1]][:NCAND]`. `np.fft.rfft` is unchanged.
+- `bench_latency.py` `walking_hi`, 2 s, this box (Python 3.12.3, NumPy 2.5.5), `SideChain.analyze` median / p95 / total ms: 48 kHz closed-loop 0.647 / 0.980 / 90.9 -> 0.523 / 0.636 / 69.6; 16 kHz closed-loop 0.276 / 0.612 / 36.7 -> 0.271 / 0.547 / 33.3; 48 kHz notch 0.643 / 0.862 / 83.8 -> 0.574 / 0.725 / 72.4. `_features` median 59.9 -> 37.6 µs/call at 48 kHz closed-loop. Isolated hop-sized pushes of the seeded tone+noise signal: tracemalloc peak of one `_features` call 1.91 -> 1.23 KiB; one `analyze` call median 9.70 -> 9.18 KiB at both rates.
+- New `tests/test_sidechain_features_opt.py` (52 cases): candidates, features and side-chain state against the 0.4.27 methods bit for bit at 16, 44.1 and 48 kHz with random push sizes (history ring wraps); `_features` at boundary bins `k` near 0 and `nb-1`, wrap-around `t % HIST < 8`, `nfp` of 0 / 1 / >1, and first-True `argmax` ties; top-`NCAND` order against `np.argsort(b)[::-1]` with equal peak magnitudes; `NullynEngine` output SHA-256 against a 0.4.27 `SideChain` for every `bench_latency.py` scenario at 48 kHz closed-loop, 16 kHz closed-loop and 48 kHz notch; allocation checks that compare against the 0.4.27 methods rather than a fixed KiB ceiling. `tests/test_features_scratch.py` now checks the scalar history window against fancy indexing at every ring position. The suite goes from 424 to 476 tests.
+
 ## 0.4.27 — 2026-12-19
 
 `ClosedLoopAFC._fir` and `_update_lpc` reuse persistent scratch buffers instead of allocating a concatenated FIR input, the LPC autocorrelation, the pitch-score array and the pitch-predictor tap on every call (issue #102). Engine output is byte-identical.
