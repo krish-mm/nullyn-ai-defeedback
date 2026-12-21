@@ -25,6 +25,8 @@ repository until a provisional patent is filed.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 from nullyn._accel import levinson_scipy as levinson, warmup as _accel_warmup
 from scipy import fft as _sfft
@@ -246,6 +248,16 @@ class ClosedLoopAFC:
         self.n_path_changes = 0
         self.n_fast_blocks = 0
         self.n_blocks = 0
+        # Per-block scratch for _yhat / process (issue #106). Rebuilt here so
+        # reset() leaves no leftover residual or prediction from the last run.
+        # process() writes into these; _yhat(W) with the default out=None still
+        # allocates, so external callers never alias them.
+        self._yhat_slow_buf = np.empty(2 * B, dtype=float)
+        self._yhat_fast_buf = np.empty(2 * B, dtype=float)
+        self._e_slow_buf = np.empty(B, dtype=float)
+        self._e_fast_buf = np.empty(B, dtype=float)
+        self._e_buf = np.empty(B, dtype=float)
+        self._sq_buf = np.empty(B, dtype=float)
         if self.inner is not None:
             self.inner.reset()
             if self._thr0 is not None:
@@ -318,13 +330,20 @@ class ClosedLoopAFC:
             return y, st
         return y, z[-len(st):]
 
-    def _yhat(self, W):
+    def _yhat(self, W, out=None):
         B = self.B
         if self._fft_out:
             # Same products and the same partition-by-partition sum as
             # np.sum(X * W, axis=0), without the (P, K) temporary.
             np.multiply(self.X, W, out=self._prod)
             np.add.reduce(self._prod, axis=0, out=self._yacc)
+            if out is not None:
+                # Write the length-2B inverse into the caller's buffer and
+                # return the overlap-save half. process() passes a persistent
+                # scratch; the default out=None still allocates so external
+                # callers of _yhat(W) never alias those buffers (issue #106).
+                np.fft.irfft(self._yacc, n=2 * B, out=out)
+                return out[B:]
             return np.fft.irfft(self._yacc, n=2 * B)[B:]
         return np.fft.irfft(np.sum(self.X * W, axis=0), n=2 * B)[B:]
 
@@ -350,7 +369,9 @@ class ClosedLoopAFC:
         # term is added first and 1e-12 second, the same float64 order as the
         # allocating expression (issue #100).
         np.sum(self.Xp, axis=0, out=self._nrm)
-        self._nrm += self.delta_rel * np.mean(self._nrm)
+        # Same float64 pairwise reduction as np.mean(_nrm), without the
+        # scalar-ufunc dispatch (issue #106).
+        self._nrm += self.delta_rel * (float(np.add.reduce(self._nrm)) / len(self._nrm))
         self._nrm += 1e-12
         return self._cXs, self._nrm
 
@@ -444,28 +465,33 @@ class ClosedLoopAFC:
             if self.tracking:
                 self.W_fast = self.W.copy()
 
-        yhat_slow = self._yhat(self.W)
-        e_slow = x - yhat_slow
-        pe_slow = float(np.mean(e_slow * e_slow))
-        px = float(np.mean(x * x)) + 1e-16
+        yhat_slow = self._yhat(self.W, out=self._yhat_slow_buf)
+        e_slow = np.subtract(x, yhat_slow, out=self._e_slow_buf)
+        # np.mean(v * v) is add.reduce(v * v) / B on float64; multiply into
+        # _sq_buf so the square is not a live temporary (issue #106).
+        np.multiply(e_slow, e_slow, out=self._sq_buf)
+        pe_slow = float(np.add.reduce(self._sq_buf) / B)
+        np.multiply(x, x, out=self._sq_buf)
+        px = float(np.add.reduce(self._sq_buf) / B) + 1e-16
 
         if self.tracking:
-            yhat_fast = self._yhat(self.W_fast)
-            e_fast = x - yhat_fast
-            pe_fast = float(np.mean(e_fast * e_fast))
+            yhat_fast = self._yhat(self.W_fast, out=self._yhat_fast_buf)
+            e_fast = np.subtract(x, yhat_fast, out=self._e_fast_buf)
+            np.multiply(e_fast, e_fast, out=self._sq_buf)
+            pe_fast = float(np.add.reduce(self._sq_buf) / B)
         else:
             yhat_fast = None
             e_fast = None
             pe_fast = pe_slow
 
         # ERLE of the slow (careful) model decides whether we dare leave it.
-        erle_slow = 10.0 * np.log10(px / (pe_slow + 1e-16))
-        erle_fast = 10.0 * np.log10(px / (pe_fast + 1e-16)) if self.tracking else erle_slow
+        # math.log10 on a Python float; erle_fast was unused.
+        erle_slow = 10.0 * math.log10(px / (pe_slow + 1e-16))
 
         if self.pe_avg <= 0.0:
             self.pe_avg = pe_slow
             self.px_avg = px
-        erle_avg = 10.0 * np.log10((self.px_avg + 1e-16) / (self.pe_avg + 1e-16))
+        erle_avg = 10.0 * math.log10((self.px_avg + 1e-16) / (self.pe_avg + 1e-16))
         jump = pe_slow > self.pe_avg * self._db_ratio("erle_drop_db")
         dropped = (erle_avg - erle_slow) >= self.erle_drop_db
         # A path change is a jump or ERLE drop from a *previously good*
@@ -525,10 +551,16 @@ class ClosedLoopAFC:
             self.hurt_run = 0
         if self.hurt_run >= 3:
             target = px / (pe_sel + 1e-16)
-            self.gamma = 0.8 * self.gamma + 0.2 * float(np.clip(target, 0.0, 1.0))
+            clipped = 0.0 if target < 0.0 else (1.0 if target > 1.0 else target)
+            self.gamma = 0.8 * self.gamma + 0.2 * clipped
         else:
             self.gamma = 0.8 * self.gamma + 0.2 * 1.0
-        e = x - self.gamma * yhat
+        # e = x - gamma * yhat, written into _e_buf. inner.process copies the
+        # block into its own ring / output and does not keep a live reference
+        # to e; when inner is None, np.clip below still returns a fresh array
+        # so callers never alias _e_buf (issue #106).
+        e = np.multiply(yhat, self.gamma, out=self._e_buf)
+        np.subtract(x, e, out=e)
 
         unreliable = self.tracking and (self.change_timer > 0 or self.gamma < 0.7)
         self._set_notch_mode(unreliable)

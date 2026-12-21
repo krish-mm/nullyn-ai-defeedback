@@ -4,6 +4,15 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.29 — 2026-12-21
+
+`ClosedLoopAFC._yhat`, `process` and `_adapt_shared` reuse persistent scratch buffers and replace per-block `np.mean` / scalar-ufunc work (issue #106). Engine output is byte-identical.
+
+- `src/nullyn/closedloop/afc.py`: `reset()` preallocates `_yhat_slow_buf` / `_yhat_fast_buf` (length `2B`) and `_e_slow_buf` / `_e_fast_buf` / `_e_buf` / `_sq_buf` (length `B`). `_yhat(W, out=None)` writes `np.fft.irfft(..., out=out)` when NumPy 2.0+ `out=` is available and `out` is given, and still allocates when `out is None` so external callers never alias the scratch. `process` forms `e_slow`, `e_fast` and `e = x - gamma * yhat` in those buffers; `pe_slow`, `px` and `pe_fast` are `float(np.add.reduce(v * v) / B)`, the same float64 pairwise reduction as `np.mean`. Scalar ERLE uses `math.log10`; the unused `erle_fast` local is gone; the safety-gate clamp is a scalar compare. `_adapt_shared` uses `float(np.add.reduce(_nrm)) / len(_nrm)` in place of `np.mean(_nrm)`. FFT backends and algorithm parameters are unchanged. `np.clip` of the returned block still allocates, so callers never alias `_e_buf`.
+- tracemalloc (Python 3.12.3, NumPy 2.5.5, SciPy 1.18.1). Isolated `ClosedLoopAFC.process` (fallback on, seeded noise, 40 blocks after 80 warm-up) median / max 16.20 / 64.63 -> 5.08 / 53.51 KiB at 48 kHz and 7.74 / 16.54 -> 3.60 / 12.41 KiB at 16 kHz. `NullynEngine.process` `walking_hi` 2 s alloc peak median / max 16.76 / 64.53 -> 5.67 / 53.32 KiB at 48 kHz and 7.62 / 17.33 -> 3.53 / 13.21 KiB at 16 kHz. The new buffers are 12,288 bytes at 48 kHz and 4,096 bytes at 16 kHz.
+- `bench_latency.py` (seed 20261126, 2 s, this box) one timing pair (median / p95 / p99, ms): closed loop 48 kHz 0.666 / 1.417 / 1.481 -> 0.636 / 1.383 / 1.482, 16 kHz 0.324 / 0.861 / 0.900 -> 0.301 / 0.843 / 0.873, notch 0.079 / 0.555 / 0.598 -> 0.073 / 0.540 / 0.572. That spread is run-to-run noise; the allocation drop is the change. Seeded closed-loop engine output at 16 kHz and 48 kHz, all four `bench_latency` scenarios, matches `main` with `max |diff| == 0.0`.
+- New `tests/test_afc_process_scratch.py` (40 cases): canceller and engine output against the 0.4.28 expressions bit for bit at 16 and 48 kHz, tracking on and off, PEM on and off, fallback on and off, path-change and safety-gate (`hurt_run >= 3`) branches, and sound-check probe mode; `_yhat(W)` with default `out=None` does not alias the scratch; consecutive `process` outputs are distinct arrays; `reset()` rebuilds the buffers; allocation checks compare against the 0.4.28 methods rather than a fixed KiB ceiling, and are skipped on NumPy 1.x. The suite goes from 476 to 516 tests.
+
 ## 0.4.28 — 2026-12-20
 
 `SideChain._features` scans the 8-frame history window in Python and `SideChain.analyze` gathers peak neighbours into persistent buffers (issue #104). Engine output is byte-identical.
