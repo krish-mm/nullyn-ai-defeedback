@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import numpy as np
 
+from ._accel import HAS_NUMBA
 from .constants import RESEARCH_FS
-from .features import SideChain
+from .features import NCAND, SideChain
 from .filters import NotchBank
 from .models import load_classic_config, load_detector_params
 
@@ -20,6 +21,15 @@ class TinyMLP:
     def __init__(self, params):
         self.mu, self.sd = params["mu"], params["sd"]
         self.W, self.b = params["W"], params["b"]
+        n_in = int(np.asarray(self.mu).shape[0])
+        # Persistent scratch for at most NCAND candidates (issue #108).
+        self._X = np.empty((NCAND, n_in), dtype=np.float64)
+        self._n = np.empty((NCAND, n_in), dtype=np.float64)
+        hidden = [int(W.shape[1]) for W in self.W]
+        self._h = np.empty((NCAND, max(hidden)), dtype=np.float64)
+        self._h2 = np.empty((NCAND, hidden[1] if len(hidden) > 1 else hidden[0]),
+                            dtype=np.float64)
+        self._out = np.empty(NCAND, dtype=np.float64)
 
     def __call__(self, X):
         h = (X - self.mu) / self.sd
@@ -28,6 +38,33 @@ class TinyMLP:
             if i < len(self.W) - 1:
                 h = np.maximum(h, 0)
         return 1 / (1 + np.exp(-h[:, 0]))
+
+    def _predict_inplace(self, m):
+        """Forward pass for ``m <= NCAND`` rows already stored in ``self._X``.
+
+        Writes probabilities into ``self._out[:m]`` and returns that view.
+        Callers that retain the result must copy it; public ``__call__``
+        stays on the allocating path so external callers never alias scratch.
+        """
+        X = self._X[:m]
+        h = self._n[:m]
+        np.subtract(X, self.mu, out=h)
+        np.divide(h, self.sd, out=h)
+        src = h
+        bufs = (self._h, self._h2, self._h)
+        for i, (W, b) in enumerate(zip(self.W, self.b)):
+            nxt = bufs[i][:m, :W.shape[1]]
+            np.matmul(src, W, out=nxt)
+            nxt += b
+            if i < len(self.W) - 1:
+                np.maximum(nxt, 0, out=nxt)
+            src = nxt
+        out = self._out[:m]
+        np.negative(src[:, 0], out=out)
+        np.exp(out, out=out)
+        out += 1.0
+        np.divide(1.0, out, out=out)
+        return out
 
 
 class NotchSuppressor:
@@ -65,6 +102,16 @@ class NotchSuppressor:
                 self.log.append((self.now, f))
         return y
 
+    def _consume_into(self, chunk, dst):
+        self.bank.process(chunk, out=dst)
+        for cands in self.sc.push(chunk):
+            self.now += self.sc.hop / self.sc.fs
+            self.bank.tick(self.now, self.sc.hop / self.sc.fs)
+            for f, s in self.decide(cands):
+                self.bank.hit(f, self.now, s)
+                self.log.append((self.now, f))
+        return dst
+
     def process(self, x):
         """Filter ``x`` and update notches when an analysis frame completes.
 
@@ -81,7 +128,12 @@ class NotchSuppressor:
             if until_frame <= 0:
                 until_frame = self.sc.hop
             n = min(len(x) - i, until_frame)
-            out[i:i + n] = self._consume(x[i:i + n])
+            if HAS_NUMBA:
+                self._consume_into(x[i:i + n], out[i:i + n])
+            else:
+                # SciPy sosfilt allocates its own output; keep the 0.4.29
+                # copy into ``out`` so the fallback path does not grow.
+                out[i:i + n] = self._consume(x[i:i + n])
             i += n
         return out
 
@@ -147,7 +199,14 @@ class NullynV0(NotchSuppressor):
         if not cands:
             self._persistent([], self.need)
             return []
-        X = np.array([c["x"] for c in cands])
-        p = self.model(X)
+        m = len(cands)
+        if m <= NCAND:
+            X = self.model._X
+            for i, c in enumerate(cands):
+                X[i] = c["x"]
+            p = self.model._predict_inplace(m)
+        else:
+            X = np.array([c["x"] for c in cands])
+            p = self.model(X)
         fl = [c["f"] for c, pi in zip(cands, p) if pi >= self.thr]
         return [(f, 1.0) for f in self._persistent(fl, self.need)]
