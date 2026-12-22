@@ -10,6 +10,7 @@ Window and hop lengths scale with sample rate so that a 64 ms window and
 
 from __future__ import annotations
 
+import heapq
 import math
 
 import numpy as np
@@ -76,6 +77,29 @@ def _std8(x0, x1, x2, x3, x4, x5, x6, x7):
     d7 = x7 - mean
     ss = _sum8(d0 * d0, d1 * d1, d2 * d2, d3 * d3, d4 * d4, d5 * d5, d6 * d6, d7 * d7)
     return math.sqrt(ss / 8.0)
+
+
+def _peaks_tied(b, m):
+    """True when any two of the ``m`` peak magnitudes are exactly equal."""
+    for i in range(m):
+        vi = b[i]
+        for j in range(i + 1, m):
+            if b[j] == vi:
+                return True
+    return False
+
+
+def _top_peak_index(b, m, n_take):
+    """Indices of the ``n_take`` largest entries of ``b[:m]``, descending.
+
+    When every magnitude is unique the order is unique, so a heap selection
+    matches ``np.argsort(b)[::-1][:n_take]``. Equal magnitudes fall back to
+    ``np.argsort`` so the unstable tie order stays the same as 0.4.29.
+    """
+    if _peaks_tied(b, m):
+        order = np.argsort(b[:m])
+        return [int(order[m - 1 - t]) for t in range(n_take)]
+    return heapq.nlargest(n_take, range(m), key=b.__getitem__)
 
 
 def _neigh_mean(neigh, n):
@@ -341,17 +365,17 @@ class SideChain:
         maxP = np.max(P[lo:hi])
         cands = []
         if len(k):
-            # Full argsort of the peak magnitudes, then the last NCAND
-            # entries in reverse. Same permutation (and the same unstable
-            # tie order) as k[np.argsort(b)[::-1]][:NCAND], without the
-            # reversed copy or the fancy-index gather of k.
+            # Top NCAND peaks by interpolated magnitude. Unique values use a
+            # heap selection; ties fall back to np.argsort so the candidate
+            # order stays identical to k[np.argsort(b)[::-1]][:NCAND].
             m = len(k)
             b = self._pb[:m]
-            order = np.argsort(b)
-            n_strong = int(np.sum(b > meanP + 20))
+            np.greater(b, meanP + 20, out=self._sb[:m])
+            n_strong = int(np.count_nonzero(self._sb[:m]))
             n_take = NCAND if m > NCAND else m
+            tops = _top_peak_index(b, m, n_take)
             for t in range(n_take):
-                kk = k[order[m - 1 - t]]
+                kk = k[tops[t]]
                 if P[kk] < meanP + 6:
                     continue
                 cands.append(self._features(kk, P, d[kk], meanP, maxP, flux, n_strong))

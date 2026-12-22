@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 from .constants import RESEARCH_FS
-from ._accel import sosfilt, warmup as _accel_warmup
+from ._accel import HAS_NUMBA, sosfilt, sosfilt_into, warmup as _accel_warmup
 
 
 def peaking_eq(f0, gain_db, q, fs=RESEARCH_FS):
@@ -151,14 +151,27 @@ class NotchBank:
             self._set_n(write)
             self.dirty = True
 
-    def process(self, x):
+    def process(self, x, out=None):
         x = np.asarray(x, dtype=float).reshape(-1)
         n = self._n
         if self.dirty:
             self._rebuild_dirty()
             self.dirty = False
         if n == 0:
+            if out is not None:
+                np.copyto(out, x)
+                return out
             return x
-        y, zf = sosfilt(self._sos[:n], x, zi=self._zi[:n])
-        self._zi[:n] = zf
-        return y
+        if not HAS_NUMBA:
+            # SciPy always allocates its own output; keep the 0.4.29 return
+            # path when the caller did not ask for ``out``.
+            y, zf = sosfilt(self._sos[:n], x, zi=self._zi[:n])
+            self._zi[:n] = zf
+            if out is not None:
+                np.copyto(out, y)
+                return out
+            return y
+        if out is None:
+            out = np.empty(x.size, dtype=np.float64)
+        sosfilt_into(self._sos[:n], x, out, self._zi[:n])
+        return out
