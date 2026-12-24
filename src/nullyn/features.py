@@ -10,7 +10,6 @@ Window and hop lengths scale with sample rate so that a 64 ms window and
 
 from __future__ import annotations
 
-import heapq
 import math
 
 import numpy as np
@@ -79,27 +78,59 @@ def _std8(x0, x1, x2, x3, x4, x5, x6, x7):
     return math.sqrt(ss / 8.0)
 
 
-def _peaks_tied(b, m):
-    """True when any two of the ``m`` peak magnitudes are exactly equal."""
-    for i in range(m):
-        vi = b[i]
-        for j in range(i + 1, m):
-            if b[j] == vi:
-                return True
-    return False
+def _argsort_top_peak_index(b, m, n_take):
+    """``np.argsort(b[:m])[::-1][:n_take]`` as a list of Python ints."""
+    take = m if n_take > m else n_take
+    order = np.argsort(b[:m])
+    return [int(order[m - 1 - j]) for j in range(take)]
 
 
 def _top_peak_index(b, m, n_take):
     """Indices of the ``n_take`` largest entries of ``b[:m]``, descending.
 
-    When every magnitude is unique the order is unique, so a heap selection
-    matches ``np.argsort(b)[::-1][:n_take]``. Equal magnitudes fall back to
-    ``np.argsort`` so the unstable tie order stays the same as 0.4.29.
+    A single-pass top-``k`` scan with ``k = min(m, n_take + 1)`` is enough
+    when those ``k`` values are strictly decreasing and contain no NaN.
+    Ties among the top ``n_take`` values, a tie at the ``n_take`` /
+    ``n_take + 1`` cutoff, or any NaN fall back to ``np.argsort`` so the
+    order stays identical to ``np.argsort(b[:m])[::-1][:n_take]``. Ties
+    strictly below the cutoff cannot change that prefix.
     """
-    if _peaks_tied(b, m):
-        order = np.argsort(b[:m])
-        return [int(order[m - 1 - t]) for t in range(n_take)]
-    return heapq.nlargest(n_take, range(m), key=b.__getitem__)
+    if n_take <= 0 or m <= 0:
+        return []
+    k = n_take + 1 if m > n_take else m
+    take = m if n_take > m else n_take
+    if isinstance(b, np.ndarray) and b.ndim == 1 and b.flags.c_contiguous:
+        src = memoryview(b[:m])
+    else:
+        src = b
+    t_val = [0.0] * k
+    t_idx = [0] * k
+    filled = 0
+    for i in range(m):
+        v = float(src[i])
+        if v != v:
+            return _argsort_top_peak_index(b, m, n_take)
+        if filled < k:
+            j = filled
+            while j > 0 and t_val[j - 1] < v:
+                t_val[j] = t_val[j - 1]
+                t_idx[j] = t_idx[j - 1]
+                j -= 1
+            t_val[j] = v
+            t_idx[j] = i
+            filled += 1
+        elif v > t_val[k - 1]:
+            j = k - 1
+            while j > 0 and t_val[j - 1] < v:
+                t_val[j] = t_val[j - 1]
+                t_idx[j] = t_idx[j - 1]
+                j -= 1
+            t_val[j] = v
+            t_idx[j] = i
+    for t in range(k - 1):
+        if not (t_val[t] > t_val[t + 1]):
+            return _argsort_top_peak_index(b, m, n_take)
+    return t_idx[:take]
 
 
 def _neigh_mean(neigh, n):
@@ -365,9 +396,10 @@ class SideChain:
         maxP = np.max(P[lo:hi])
         cands = []
         if len(k):
-            # Top NCAND peaks by interpolated magnitude. Unique values use a
-            # heap selection; ties fall back to np.argsort so the candidate
-            # order stays identical to k[np.argsort(b)[::-1]][:NCAND].
+            # Top NCAND peaks by interpolated magnitude. A single-pass top-k
+            # scan is used when the top NCAND+1 values are strictly decreasing;
+            # ties or NaN fall back to np.argsort so the candidate order stays
+            # identical to k[np.argsort(b)[::-1]][:NCAND].
             m = len(k)
             b = self._pb[:m]
             np.greater(b, meanP + 20, out=self._sb[:m])

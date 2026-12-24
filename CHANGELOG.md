@@ -4,6 +4,13 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.31 — 2026-12-24
+
+`SideChain.analyze` selects the top `NCAND` peaks with a single-pass O(m) scan instead of the O(m²) `_peaks_tied` check from 0.4.30 (issue #110). Engine output is byte-identical.
+
+- `src/nullyn/features.py`: `_top_peak_index(b, m, n_take)` walks `b[:m]` once and keeps the `k = min(m, n_take + 1)` largest values and indices in two length-`k` lists. C-contiguous 1-D arrays are read through `memoryview(b[:m])`; other sequences are indexed directly. A NaN (`v != v`) or a non-strict decrease among those `k` values (a tie inside the top `n_take`, or a tie at the `n_take` / `n_take + 1` cutoff) falls back to `np.argsort(b[:m])`, so the order stays `np.argsort(b[:m])[::-1][:n_take]`. Ties strictly below the cutoff take the fast path. `_peaks_tied` and the unused `heapq` import are gone. `n_take <= 0` or `m <= 0` returns `[]`.
+- New `tests/test_top_peak_index.py` (52 cases): `_top_peak_index` against `np.argsort` for unique values, ties inside the top `n_take`, ties at the cutoff, ties strictly below the cutoff (fast path, `np.argsort` unused), all-equal arrays, `-inf` / `+inf`, NaN at the start / middle / end, `m <= n_take`, `m == 1`, `n_take <= 0`, `m <= 0`, negative values, non-contiguous slices, and `b` longer than `m`. `SideChain.analyze` and `NullynEngine.process` SHA-256 at 16 kHz and 48 kHz, modes `notch` and `closedloop`, match an `np.argsort` reference with numba and with `NULLYN_NUMBA=0`. Allocation checks keep per-call and per-block peaks at the 0.4.30 level. The suite goes from 601 to 653 tests.
+
 ## 0.4.30 — 2026-12-22
 
 `NotchBank`, `NotchSuppressor`, `TinyMLP` and `SideChain.analyze` reuse scratch buffers and drop the per-block / per-frame temporaries of the notch path (issue #108). Engine output is byte-identical.
