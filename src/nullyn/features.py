@@ -14,6 +14,8 @@ import math
 
 import numpy as np
 
+from . import _accel
+from ._accel import HAS_NUMBA
 from .constants import RESEARCH_FS
 
 # numpy.fft ``out=`` needs NumPy 2.0 (see closedloop/afc.py, issue #75).
@@ -208,6 +210,13 @@ class SideChain:
         self._cont_prev = np.empty(self.nb, dtype=bool)
         self._born = np.empty(self.nb, dtype=bool)
         self._cont = np.empty(self.nb, dtype=bool)
+        # Tiny scratch for the optional Numba top-k scan (issue #112).
+        self._tops = np.empty(NCAND, dtype=np.intp)
+        self._tk_val = np.empty(NCAND + 1, dtype=np.float64)
+        self._tk_idx = np.empty(NCAND + 1, dtype=np.intp)
+        # Compile SideChain kernels now so a standalone caller never pays
+        # JIT time on the first audio callback.
+        _accel.warmup()
 
     def reset(self):
         self.buf[:] = 0
@@ -324,90 +333,112 @@ class SideChain:
         self.hist[i] = P
         self.flux_hist[i] = flux
         lo, hi = self.kmin, self.kmax
-        seg = P[lo - 1:hi + 2]
-        # Write straight into this frame's history rows (issue #25) instead of
-        # allocating fresh arrays and copying them in.
-        is_pk = self.pk_hist[i]
-        is_pk[:] = False
-        mid = is_pk[lo:hi + 1]
-        ge = self._ge[:mid.size]
-        np.greater(seg[1:-1], seg[:-2], out=mid)
-        np.greater_equal(seg[1:-1], seg[2:], out=ge)
-        np.logical_and(mid, ge, out=mid)
         d = self.fr_hist[i]
-        d[:] = 0.0
-        k = np.nonzero(is_pk)[0]
-        if len(k):
-            # Parabolic peak interpolation, d = 0.5 * (a - c) / (a - 2 * b + c)
-            # where |den| > 1e-9 and 0 elsewhere, evaluated in place on short
-            # scratch arrays (same operations, same order). Neighbour bins
-            # are gathered with take into persistent buffers (issue #104).
+        if HAS_NUMBA:
+            # Single compiled pass: peak mask, parabolic offsets, packed
+            # (k, P[k]), circular neighbour max/or, run and birth_flux.
+            m = int(_accel._peaks_and_run_nb(
+                P, lo, hi, self.nb, self.pk_hist[i], d,
+                self.pk_hist[(self.t - 1) % HIST],
+                self.run, self.birth_flux, flux,
+                self._km1, self._pb, self._prev_run, self._bf,
+            ))
+            k = self._km1
+        else:
+            seg = P[lo - 1:hi + 2]
+            # Write straight into this frame's history rows (issue #25) instead of
+            # allocating fresh arrays and copying them in.
+            is_pk = self.pk_hist[i]
+            is_pk[:] = False
+            mid = is_pk[lo:hi + 1]
+            ge = self._ge[:mid.size]
+            np.greater(seg[1:-1], seg[:-2], out=mid)
+            np.greater_equal(seg[1:-1], seg[2:], out=ge)
+            np.logical_and(mid, ge, out=mid)
+            d[:] = 0.0
+            k = np.nonzero(is_pk)[0]
+            if len(k):
+                # Parabolic peak interpolation, d = 0.5 * (a - c) / (a - 2 * b + c)
+                # where |den| > 1e-9 and 0 elsewhere, evaluated in place on short
+                # scratch arrays (same operations, same order). Neighbour bins
+                # are gathered with take into persistent buffers (issue #104).
+                m = len(k)
+                km1 = self._km1[:m]
+                kp1 = self._kp1[:m]
+                a = self._pa[:m]
+                b = self._pb[:m]
+                c = self._pc[:m]
+                np.subtract(k, 1, out=km1)
+                np.add(k, 1, out=kp1)
+                np.take(P, km1, out=a)
+                np.take(P, k, out=b)
+                np.take(P, kp1, out=c)
+                den = self._s1[:m]
+                np.multiply(b, 2, out=den)
+                np.subtract(a, den, out=den)
+                np.add(den, c, out=den)
+                np.subtract(a, c, out=a)
+                np.multiply(a, 0.5, out=a)
+                np.divide(a, den, out=a)
+                small = self._sb[:m]
+                np.abs(den, out=den)
+                np.greater(den, 1e-9, out=small)
+                np.logical_not(small, out=small)
+                np.putmask(a, small, 0.0)
+                d[k] = a
+            prev_pk = self.pk_hist[(self.t - 1) % HIST]
+            near_prev = self._neighbors_or(prev_pk)
+            prev_run = self._neighbors_max(self.run, self._pad_int, self._prev_run)
+            bf = self._neighbors_max(self.birth_flux, self._pad_f, self._bf)
+            # run = prev_run + 1 where a peak continues a neighbouring peak of the
+            # previous frame, 1 where a peak is new, 0 elsewhere. prev_run and bf
+            # are copies, so run and birth_flux can be overwritten in place.
+            run = self.run
+            cont_prev = self._cont_prev
+            np.logical_and(is_pk, near_prev, out=cont_prev)
+            run.fill(0)
+            np.copyto(run, 1, where=is_pk)
+            np.add(prev_run, 1, out=run, where=cont_prev)
+            born = self._born
+            np.equal(run, 1, out=born)
+            np.logical_and(born, is_pk, out=born)
+            cont = self._cont
+            np.logical_not(born, out=cont)
+            np.logical_and(cont, is_pk, out=cont)
+            bfl = self.birth_flux
+            bfl.fill(0.0)
+            np.copyto(bfl, bf, where=cont)
+            np.copyto(bfl, flux, where=born)
             m = len(k)
-            km1 = self._km1[:m]
-            kp1 = self._kp1[:m]
-            a = self._pa[:m]
-            b = self._pb[:m]
-            c = self._pc[:m]
-            np.subtract(k, 1, out=km1)
-            np.add(k, 1, out=kp1)
-            np.take(P, km1, out=a)
-            np.take(P, k, out=b)
-            np.take(P, kp1, out=c)
-            den = self._s1[:m]
-            np.multiply(b, 2, out=den)
-            np.subtract(a, den, out=den)
-            np.add(den, c, out=den)
-            np.subtract(a, c, out=a)
-            np.multiply(a, 0.5, out=a)
-            np.divide(a, den, out=a)
-            small = self._sb[:m]
-            np.abs(den, out=den)
-            np.greater(den, 1e-9, out=small)
-            np.logical_not(small, out=small)
-            np.putmask(a, small, 0.0)
-            d[k] = a
-        prev_pk = self.pk_hist[(self.t - 1) % HIST]
-        near_prev = self._neighbors_or(prev_pk)
-        prev_run = self._neighbors_max(self.run, self._pad_int, self._prev_run)
-        bf = self._neighbors_max(self.birth_flux, self._pad_f, self._bf)
-        # run = prev_run + 1 where a peak continues a neighbouring peak of the
-        # previous frame, 1 where a peak is new, 0 elsewhere. prev_run and bf
-        # are copies, so run and birth_flux can be overwritten in place.
-        run = self.run
-        cont_prev = self._cont_prev
-        np.logical_and(is_pk, near_prev, out=cont_prev)
-        run.fill(0)
-        np.copyto(run, 1, where=is_pk)
-        np.add(prev_run, 1, out=run, where=cont_prev)
-        born = self._born
-        np.equal(run, 1, out=born)
-        np.logical_and(born, is_pk, out=born)
-        cont = self._cont
-        np.logical_not(born, out=cont)
-        np.logical_and(cont, is_pk, out=cont)
-        bfl = self.birth_flux
-        bfl.fill(0.0)
-        np.copyto(bfl, bf, where=cont)
-        np.copyto(bfl, flux, where=born)
         pw = tmp[:hi - lo]
         np.divide(P[lo:hi], 10, out=pw)
         np.power(10, pw, out=pw)
         meanP = 10 * np.log10(np.mean(pw) + 1e-12)
         maxP = np.max(P[lo:hi])
         cands = []
-        if len(k):
+        if m:
             # Top NCAND peaks by interpolated magnitude. A single-pass top-k
             # scan is used when the top NCAND+1 values are strictly decreasing;
             # ties or NaN fall back to np.argsort so the candidate order stays
             # identical to k[np.argsort(b)[::-1]][:NCAND].
-            m = len(k)
             b = self._pb[:m]
-            np.greater(b, meanP + 20, out=self._sb[:m])
-            n_strong = int(np.count_nonzero(self._sb[:m]))
             n_take = NCAND if m > NCAND else m
-            tops = _top_peak_index(b, m, n_take)
+            if HAS_NUMBA:
+                n_strong, need_fallback = _accel._topk_and_strong_nb(
+                    self._pb, m, n_take, float(meanP),
+                    self._tops, self._tk_val, self._tk_idx,
+                )
+                n_strong = int(n_strong)
+                if need_fallback:
+                    tops = _argsort_top_peak_index(b, m, n_take)
+                else:
+                    tops = self._tops
+            else:
+                np.greater(b, meanP + 20, out=self._sb[:m])
+                n_strong = int(np.count_nonzero(self._sb[:m]))
+                tops = _top_peak_index(b, m, n_take)
             for t in range(n_take):
-                kk = k[tops[t]]
+                kk = int(k[tops[t]])
                 if P[kk] < meanP + 6:
                     continue
                 cands.append(self._features(kk, P, d[kk], meanP, maxP, flux, n_strong))
@@ -435,100 +466,111 @@ class SideChain:
         np.power(10, neigh, out=neigh)
         # Mean matches np.mean; np.log10 stays (math.log10 is not bit-identical).
         pnpr = P[k] - 10 * np.log10(_neigh_mean(neigh, n_nb) + 1e-12)
-        kf = k + dk
-        phpr = P[k] - max(_lv(P, 2 * kf, nb), _lv(P, 3 * kf, nb), _lv(P, 4 * kf, nb))
-        subhr = P[k] - _lv(P, 0.5 * kf, nb)
-        # Last 8 frames (newest first) of the bins around the candidate.
-        # Direct scalar scan: no 8x3 gather buffers (issue #104).
-        lo = 0 if k < 1 else k - 1
-        hi = k + 2
-        if hi > nb:
-            hi = nb
-        ncols = hi - lo
-        newest = self.t % HIST
-        hist = self.hist
-        pk_hist = self.pk_hist
-        fr_hist = self.fr_hist
-        fpos = self._fpos
-        nfp = 0
-        ip_count = 0
-        loc0 = loc1 = loc2 = loc3 = loc4 = loc5 = loc6 = loc7 = 0.0
-        for r in range(8):
-            ii = newest - r
-            if ii < 0:
-                ii += HIST
-            row = hist[ii]
-            if ncols >= 3:
-                v0 = float(row[lo])
-                v1 = float(row[lo + 1])
-                v2 = float(row[lo + 2])
-                lvmax = v0 if v0 >= v1 else v1
-                if v2 > lvmax:
-                    lvmax = v2
-            elif ncols == 2:
-                v0 = float(row[lo])
-                v1 = float(row[lo + 1])
-                lvmax = v0 if v0 >= v1 else v1
-            else:
-                lvmax = float(row[lo])
-            if r == 0:
-                loc0 = lvmax
-            elif r == 1:
-                loc1 = lvmax
-            elif r == 2:
-                loc2 = lvmax
-            elif r == 3:
-                loc3 = lvmax
-            elif r == 4:
-                loc4 = lvmax
-            elif r == 5:
-                loc5 = lvmax
-            elif r == 6:
-                loc6 = lvmax
-            else:
-                loc7 = lvmax
-            if r < 6:
-                prow = pk_hist[ii]
-                cbest = -1
-                if ncols >= 1 and prow[lo]:
-                    cbest = 0
-                elif ncols >= 2 and prow[lo + 1]:
-                    cbest = 1
-                elif ncols >= 3 and prow[lo + 2]:
-                    cbest = 2
-                if cbest >= 0:
-                    if r < 5:
-                        ip_count += 1
-                    fpos[nfp] = (lo + cbest) + fr_hist[ii, lo + cbest]
-                    nfp += 1
-        ipmp = ip_count / 5.0
-        # Least-squares slopes in closed form (same fit as np.polyfit(deg=1)).
-        # loc is newest-first, so loc[3::-1] is oldest-to-newest of the last 4.
-        slope4 = float(_X4[0]) * loc3
-        slope4 = slope4 + float(_X4[1]) * loc2
-        slope4 = slope4 + float(_X4[2]) * loc1
-        slope4 = slope4 + float(_X4[3]) * loc0
-        slope4 = slope4 / _D4
-        slope8 = float(_X8[0]) * loc7
-        slope8 = slope8 + float(_X8[1]) * loc6
-        slope8 = slope8 + float(_X8[2]) * loc5
-        slope8 = slope8 + float(_X8[3]) * loc4
-        slope8 = slope8 + float(_X8[4]) * loc3
-        slope8 = slope8 + float(_X8[5]) * loc2
-        slope8 = slope8 + float(_X8[6]) * loc1
-        slope8 = slope8 + float(_X8[7]) * loc0
-        slope8 = slope8 / _D8
-        fstd = _std_le7(fpos, nfp) if nfp > 1 else 1.0
-        amstd = _std8(loc0, loc1, loc2, loc3, loc4, loc5, loc6, loc7)
-        thr = P[k] - 6
-        l = k
-        while l > 1 and P[l - 1] > thr and k - l < 10:
-            l -= 1
-        r = k
-        while r < nb - 2 and P[r + 1] > thr and r - k < 10:
-            r += 1
-        width = float(r - l + 1)
-        f_hz = kf * self.fs / self.nfft
+        if HAS_NUMBA:
+            # Core scan / harmonics / slopes / std / width in one compiled
+            # kernel. np.log10 (pnpr) and np.log2 stay on NumPy.
+            phpr, subhr, ipmp, slope4, slope8, fstd, amstd, width, f_hz = (
+                _accel._extract_cand_core_nb(
+                    int(k), P, float(dk), nb, self.hist, self.pk_hist,
+                    self.fr_hist, int(self.t), HIST, self.fs, self.nfft,
+                    self._fpos, _X4, _D4, _X8, _D8,
+                )
+            )
+        else:
+            kf = k + dk
+            phpr = P[k] - max(_lv(P, 2 * kf, nb), _lv(P, 3 * kf, nb), _lv(P, 4 * kf, nb))
+            subhr = P[k] - _lv(P, 0.5 * kf, nb)
+            # Last 8 frames (newest first) of the bins around the candidate.
+            # Direct scalar scan: no 8x3 gather buffers (issue #104).
+            lo = 0 if k < 1 else k - 1
+            hi = k + 2
+            if hi > nb:
+                hi = nb
+            ncols = hi - lo
+            newest = self.t % HIST
+            hist = self.hist
+            pk_hist = self.pk_hist
+            fr_hist = self.fr_hist
+            fpos = self._fpos
+            nfp = 0
+            ip_count = 0
+            loc0 = loc1 = loc2 = loc3 = loc4 = loc5 = loc6 = loc7 = 0.0
+            for r in range(8):
+                ii = newest - r
+                if ii < 0:
+                    ii += HIST
+                row = hist[ii]
+                if ncols >= 3:
+                    v0 = float(row[lo])
+                    v1 = float(row[lo + 1])
+                    v2 = float(row[lo + 2])
+                    lvmax = v0 if v0 >= v1 else v1
+                    if v2 > lvmax:
+                        lvmax = v2
+                elif ncols == 2:
+                    v0 = float(row[lo])
+                    v1 = float(row[lo + 1])
+                    lvmax = v0 if v0 >= v1 else v1
+                else:
+                    lvmax = float(row[lo])
+                if r == 0:
+                    loc0 = lvmax
+                elif r == 1:
+                    loc1 = lvmax
+                elif r == 2:
+                    loc2 = lvmax
+                elif r == 3:
+                    loc3 = lvmax
+                elif r == 4:
+                    loc4 = lvmax
+                elif r == 5:
+                    loc5 = lvmax
+                elif r == 6:
+                    loc6 = lvmax
+                else:
+                    loc7 = lvmax
+                if r < 6:
+                    prow = pk_hist[ii]
+                    cbest = -1
+                    if ncols >= 1 and prow[lo]:
+                        cbest = 0
+                    elif ncols >= 2 and prow[lo + 1]:
+                        cbest = 1
+                    elif ncols >= 3 and prow[lo + 2]:
+                        cbest = 2
+                    if cbest >= 0:
+                        if r < 5:
+                            ip_count += 1
+                        fpos[nfp] = (lo + cbest) + fr_hist[ii, lo + cbest]
+                        nfp += 1
+            ipmp = ip_count / 5.0
+            # Least-squares slopes in closed form (same fit as np.polyfit(deg=1)).
+            # loc is newest-first, so loc[3::-1] is oldest-to-newest of the last 4.
+            slope4 = float(_X4[0]) * loc3
+            slope4 = slope4 + float(_X4[1]) * loc2
+            slope4 = slope4 + float(_X4[2]) * loc1
+            slope4 = slope4 + float(_X4[3]) * loc0
+            slope4 = slope4 / _D4
+            slope8 = float(_X8[0]) * loc7
+            slope8 = slope8 + float(_X8[1]) * loc6
+            slope8 = slope8 + float(_X8[2]) * loc5
+            slope8 = slope8 + float(_X8[3]) * loc4
+            slope8 = slope8 + float(_X8[4]) * loc3
+            slope8 = slope8 + float(_X8[5]) * loc2
+            slope8 = slope8 + float(_X8[6]) * loc1
+            slope8 = slope8 + float(_X8[7]) * loc0
+            slope8 = slope8 / _D8
+            fstd = _std_le7(fpos, nfp) if nfp > 1 else 1.0
+            amstd = _std8(loc0, loc1, loc2, loc3, loc4, loc5, loc6, loc7)
+            thr = P[k] - 6
+            l = k
+            while l > 1 and P[l - 1] > thr and k - l < 10:
+                l -= 1
+            r = k
+            while r < nb - 2 and P[r + 1] > thr and r - k < 10:
+                r += 1
+            width = float(r - l + 1)
+            f_hz = kf * self.fs / self.nfft
         return dict(k=k, f=f_hz, x=np.array([
             P[k] - meanP, pnpr, phpr, subhr, ipmp, slope4, slope8, fstd, amstd,
             min(self.run[k], HIST), self.birth_flux[k], width, np.log2(f_hz / 1000),

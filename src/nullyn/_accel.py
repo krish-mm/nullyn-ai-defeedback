@@ -1,4 +1,4 @@
-"""Optional numba accelerators for Levinson-Durbin and the notch cascade.
+"""Optional numba accelerators for Levinson-Durbin, the notch cascade, and SideChain.
 
 Numba is an optional extra (``pip install nullyn[fast]``). When it is not
 installed, every public function here is a thin wrapper around the same SciPy
@@ -123,10 +123,304 @@ if HAS_NUMBA:
             zi[s, 0] = z0
             zi[s, 1] = z1
         return out
+
+    @_NUMBA(cache=True, fastmath=False)
+    def _peaks_and_run_nb(P, lo, hi, nb, is_pk, fr, prev_pk, run, birth_flux,
+                          flux, k_out, b_out, prev_run, bf):
+        """Peak mask, parabolic offsets, packed peaks, and run / birth_flux.
+
+        ``den = (a - 2.0 * b) + c`` and ``((a - c) * 0.5) / den`` when
+        ``abs(den) > 1e-9``, else ``0.0``. Neighbour max / or wrap circularly
+        at bins 0 and ``nb - 1``. ``prev_run`` and ``bf`` are scratch of
+        length ``nb``. Returns the peak count ``m``; ``k_out[:m]`` and
+        ``b_out[:m]`` hold bin indices (ascending) and ``P[k]``.
+        """
+        for i in range(nb):
+            is_pk[i] = False
+            fr[i] = 0.0
+        m = 0
+        for k in range(lo, hi + 1):
+            if P[k] > P[k - 1] and P[k] >= P[k + 1]:
+                is_pk[k] = True
+                a = P[k - 1]
+                b = P[k]
+                c = P[k + 1]
+                den = (a - 2.0 * b) + c
+                if abs(den) > 1e-9:
+                    fr[k] = ((a - c) * 0.5) / den
+                else:
+                    fr[k] = 0.0
+                k_out[m] = k
+                b_out[m] = b
+                m += 1
+        for i in range(nb):
+            im1 = nb - 1 if i == 0 else i - 1
+            ip1 = 0 if i == nb - 1 else i + 1
+            rv = run[i]
+            if run[im1] > rv:
+                rv = run[im1]
+            if run[ip1] > rv:
+                rv = run[ip1]
+            prev_run[i] = rv
+            fv = birth_flux[i]
+            if birth_flux[im1] > fv:
+                fv = birth_flux[im1]
+            if birth_flux[ip1] > fv:
+                fv = birth_flux[ip1]
+            bf[i] = fv
+        for i in range(nb):
+            im1 = nb - 1 if i == 0 else i - 1
+            ip1 = 0 if i == nb - 1 else i + 1
+            near = prev_pk[i] or prev_pk[im1] or prev_pk[ip1]
+            if is_pk[i]:
+                if near:
+                    run[i] = prev_run[i] + 1
+                else:
+                    run[i] = 1
+                # born when run == 1 (new peak, or a neighbour whose run was 0)
+                if run[i] == 1:
+                    birth_flux[i] = flux
+                else:
+                    birth_flux[i] = bf[i]
+            else:
+                run[i] = 0
+                birth_flux[i] = 0.0
+        return m
+
+    @_NUMBA(cache=True, fastmath=False)
+    def _topk_and_strong_nb(b, m, n_take, mean_p, idx_out, t_val, t_idx):
+        """Count ``b[j] > mean_p + 20`` and the top ``n_take`` indices.
+
+        Returns ``(n_strong, need_fallback)``. ``need_fallback`` is True on
+        any NaN or any tie inside or at the boundary of the top
+        ``n_take + 1`` window, so the caller can use
+        ``np.argsort(b)[::-1][:n_take]``. ``t_val`` / ``t_idx`` are scratch
+        of length at least ``min(m, n_take + 1)``.
+        """
+        n_strong = 0
+        need_fallback = False
+        thr = mean_p + 20.0
+        for j in range(m):
+            v = b[j]
+            if v != v:
+                need_fallback = True
+            elif v > thr:
+                n_strong += 1
+        if n_take <= 0 or m <= 0:
+            return n_strong, need_fallback
+        k = n_take + 1 if m > n_take else m
+        take = m if n_take > m else n_take
+        filled = 0
+        for i in range(m):
+            v = b[i]
+            if v != v:
+                need_fallback = True
+                continue
+            if filled < k:
+                j = filled
+                while j > 0 and t_val[j - 1] < v:
+                    t_val[j] = t_val[j - 1]
+                    t_idx[j] = t_idx[j - 1]
+                    j -= 1
+                t_val[j] = v
+                t_idx[j] = i
+                filled += 1
+            elif v > t_val[k - 1]:
+                j = k - 1
+                while j > 0 and t_val[j - 1] < v:
+                    t_val[j] = t_val[j - 1]
+                    t_idx[j] = t_idx[j - 1]
+                    j -= 1
+                t_val[j] = v
+                t_idx[j] = i
+        if filled < k:
+            need_fallback = True
+        else:
+            for t in range(k - 1):
+                if not (t_val[t] > t_val[t + 1]):
+                    need_fallback = True
+                    break
+        if not need_fallback:
+            for t in range(take):
+                idx_out[t] = t_idx[t]
+        return n_strong, need_fallback
+
+    @_NUMBA(cache=True, fastmath=False)
+    def _lv_nb(P, j, nb):
+        """Level at bin ``j``: max of 3 bins around ``rint(j)``, or -120."""
+        jj = int(np.rint(j))
+        if jj < 1 or jj >= nb - 1:
+            return -120.0
+        a = P[jj - 1]
+        b = P[jj]
+        c = P[jj + 1]
+        m = a
+        if b > m:
+            m = b
+        if c > m:
+            m = c
+        return m
+
+    @_NUMBA(cache=True, fastmath=False)
+    def _sum_le7_nb(x, n):
+        s = x[0]
+        for i in range(1, n):
+            s += x[i]
+        return s
+
+    @_NUMBA(cache=True, fastmath=False)
+    def _sum8_nb(x0, x1, x2, x3, x4, x5, x6, x7):
+        return ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7))
+
+    @_NUMBA(cache=True, fastmath=False)
+    def _std_le7_nb(x, n):
+        mean = _sum_le7_nb(x, n) / n
+        d0 = x[0] - mean
+        ss = d0 * d0
+        for i in range(1, n):
+            d = x[i] - mean
+            ss += d * d
+        return np.sqrt(ss / n)
+
+    @_NUMBA(cache=True, fastmath=False)
+    def _std8_nb(x0, x1, x2, x3, x4, x5, x6, x7):
+        mean = _sum8_nb(x0, x1, x2, x3, x4, x5, x6, x7) / 8.0
+        d0 = x0 - mean
+        d1 = x1 - mean
+        d2 = x2 - mean
+        d3 = x3 - mean
+        d4 = x4 - mean
+        d5 = x5 - mean
+        d6 = x6 - mean
+        d7 = x7 - mean
+        ss = _sum8_nb(d0 * d0, d1 * d1, d2 * d2, d3 * d3,
+                      d4 * d4, d5 * d5, d6 * d6, d7 * d7)
+        return np.sqrt(ss / 8.0)
+
+    @_NUMBA(cache=True, fastmath=False)
+    def _extract_cand_core_nb(k, P, dk, nb, hist, pk_hist, fr_hist, t, hist_len,
+                              fs, nfft, fpos, x4, d4, x8, d8):
+        """Core candidate features: history scan, harmonics, slopes, std, width.
+
+        ``_lv`` uses ``int(np.rint(...))`` (IEEE-754 round-half-to-even).
+        ``slope4`` / ``slope8`` are left-to-right float64 sums matching
+        ``features.py``. ``np.log10`` / ``np.log2`` stay with the caller.
+        """
+        kf = k + dk
+        lv2 = _lv_nb(P, 2.0 * kf, nb)
+        lv3 = _lv_nb(P, 3.0 * kf, nb)
+        lv4 = _lv_nb(P, 4.0 * kf, nb)
+        harm = lv2
+        if lv3 > harm:
+            harm = lv3
+        if lv4 > harm:
+            harm = lv4
+        phpr = P[k] - harm
+        subhr = P[k] - _lv_nb(P, 0.5 * kf, nb)
+        lo = 0 if k < 1 else k - 1
+        hi = k + 2
+        if hi > nb:
+            hi = nb
+        ncols = hi - lo
+        newest = t % hist_len
+        nfp = 0
+        ip_count = 0
+        loc0 = 0.0
+        loc1 = 0.0
+        loc2 = 0.0
+        loc3 = 0.0
+        loc4 = 0.0
+        loc5 = 0.0
+        loc6 = 0.0
+        loc7 = 0.0
+        for r in range(8):
+            ii = newest - r
+            if ii < 0:
+                ii += hist_len
+            if ncols >= 3:
+                v0 = hist[ii, lo]
+                v1 = hist[ii, lo + 1]
+                v2 = hist[ii, lo + 2]
+                lvmax = v0 if v0 >= v1 else v1
+                if v2 > lvmax:
+                    lvmax = v2
+            elif ncols == 2:
+                v0 = hist[ii, lo]
+                v1 = hist[ii, lo + 1]
+                lvmax = v0 if v0 >= v1 else v1
+            else:
+                lvmax = hist[ii, lo]
+            if r == 0:
+                loc0 = lvmax
+            elif r == 1:
+                loc1 = lvmax
+            elif r == 2:
+                loc2 = lvmax
+            elif r == 3:
+                loc3 = lvmax
+            elif r == 4:
+                loc4 = lvmax
+            elif r == 5:
+                loc5 = lvmax
+            elif r == 6:
+                loc6 = lvmax
+            else:
+                loc7 = lvmax
+            if r < 6:
+                cbest = -1
+                if ncols >= 1 and pk_hist[ii, lo]:
+                    cbest = 0
+                elif ncols >= 2 and pk_hist[ii, lo + 1]:
+                    cbest = 1
+                elif ncols >= 3 and pk_hist[ii, lo + 2]:
+                    cbest = 2
+                if cbest >= 0:
+                    if r < 5:
+                        ip_count += 1
+                    fpos[nfp] = (lo + cbest) + fr_hist[ii, lo + cbest]
+                    nfp += 1
+        ipmp = ip_count / 5.0
+        slope4 = x4[0] * loc3
+        slope4 = slope4 + x4[1] * loc2
+        slope4 = slope4 + x4[2] * loc1
+        slope4 = slope4 + x4[3] * loc0
+        slope4 = slope4 / d4
+        slope8 = x8[0] * loc7
+        slope8 = slope8 + x8[1] * loc6
+        slope8 = slope8 + x8[2] * loc5
+        slope8 = slope8 + x8[3] * loc4
+        slope8 = slope8 + x8[4] * loc3
+        slope8 = slope8 + x8[5] * loc2
+        slope8 = slope8 + x8[6] * loc1
+        slope8 = slope8 + x8[7] * loc0
+        slope8 = slope8 / d8
+        if nfp > 1:
+            fstd = _std_le7_nb(fpos, nfp)
+        else:
+            fstd = 1.0
+        amstd = _std8_nb(loc0, loc1, loc2, loc3, loc4, loc5, loc6, loc7)
+        thr = P[k] - 6.0
+        left = k
+        while left > 1 and P[left - 1] > thr and k - left < 10:
+            left -= 1
+        right = k
+        while right < nb - 2 and P[right + 1] > thr and right - k < 10:
+            right += 1
+        width = float(right - left + 1)
+        f_hz = kf * fs / nfft
+        return phpr, subhr, ipmp, slope4, slope8, fstd, amstd, width, f_hz
 else:
     _levinson_nb = None
     _sosfilt_nb = None
     _sosfilt_inplace_nb = None
+    _peaks_and_run_nb = None
+    _topk_and_strong_nb = None
+    _lv_nb = None
+    _sum_le7_nb = None
+    _sum8_nb = None
+    _std_le7_nb = None
+    _std8_nb = None
+    _extract_cand_core_nb = None
 
 
 def levinson(r):
@@ -219,3 +513,36 @@ def warmup():
     out = np.zeros(192, dtype=np.float64)
     zi2 = np.zeros((4, 2), dtype=np.float64)
     _sosfilt_inplace_nb(sos, x, out, zi2)
+    nb = 33
+    hist_len = 64
+    P = np.linspace(-80.0, -20.0, nb).astype(np.float64)
+    P[10] = -10.0
+    is_pk = np.zeros(nb, dtype=np.bool_)
+    fr = np.zeros(nb, dtype=np.float64)
+    prev_pk = np.zeros(nb, dtype=np.bool_)
+    run = np.zeros(nb, dtype=int)
+    birth_flux = np.zeros(nb, dtype=np.float64)
+    k_out = np.empty(nb, dtype=np.intp)
+    b_out = np.empty(nb, dtype=np.float64)
+    prev_run = np.empty(nb, dtype=int)
+    bf = np.empty(nb, dtype=np.float64)
+    _peaks_and_run_nb(P, 2, 20, nb, is_pk, fr, prev_pk, run, birth_flux,
+                      0.1, k_out, b_out, prev_run, bf)
+    b = np.array([3.0, 1.0, 2.5, 0.5, 4.0, 2.0], dtype=np.float64)
+    idx_out = np.empty(5, dtype=np.intp)
+    t_val = np.empty(6, dtype=np.float64)
+    t_idx = np.empty(6, dtype=np.intp)
+    _topk_and_strong_nb(b, 6, 5, -40.0, idx_out, t_val, t_idx)
+    hist = np.full((hist_len, nb), -120.0, dtype=np.float64)
+    pk_hist = np.zeros((hist_len, nb), dtype=np.bool_)
+    fr_hist = np.zeros((hist_len, nb), dtype=np.float64)
+    hist[0] = P
+    pk_hist[0, 10] = True
+    fpos = np.empty(8, dtype=np.float64)
+    x4 = np.arange(4, dtype=np.float64) - 1.5
+    x8 = np.arange(8, dtype=np.float64) - 3.5
+    d4 = float(x4 @ x4)
+    d8 = float(x8 @ x8)
+    _lv_nb(P, 10.0, nb)
+    _extract_cand_core_nb(10, P, 0.0, nb, hist, pk_hist, fr_hist, 0, hist_len,
+                          16000.0, 1024, fpos, x4, d4, x8, d8)

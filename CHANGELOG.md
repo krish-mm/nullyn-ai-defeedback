@@ -4,6 +4,15 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.32 — 2026-12-25
+
+`SideChain.analyze` runs peak detection, run / birth_flux tracking, top-k / `n_strong` selection and candidate core features in optional Numba kernels (issue #112). Engine output is byte-identical.
+
+- `src/nullyn/_accel.py`: `_peaks_and_run_nb` is one `@njit(cache=True, fastmath=False)` pass over `lo..hi` / `0..nb` that writes `is_pk`, `fr_hist` (`den = (a - 2.0 * b) + c`, `((a - c) * 0.5) / den` when `abs(den) > 1e-9`, else `0.0`), circular neighbour max/or of `prev_pk` / `run` / `birth_flux`, the updated `run` and `birth_flux`, and packed peak indices and magnitudes. `_topk_and_strong_nb` counts `b[j] > meanP + 20.0` and the top `n_take` indices, returning `(n_strong, need_fallback)`; any NaN or any tie inside or at the boundary of the top-(`n_take+1`) window sets `need_fallback` so the caller uses `np.argsort(b)[::-1][:n_take]`. `_extract_cand_core_nb` scans the last 8 history frames (`loc0..loc7`, `ip_count`, `fpos`), evaluates `_lv` with `int(np.rint(...))`, and computes `slope4` / `slope8` (left-to-right float64 sums), `fstd`, `amstd`, `width` and `f_hz`. `warmup()` compiles the new kernels. `NULLYN_NUMBA=0` leaves the kernels `None`.
+- `src/nullyn/features.py`: `SideChain.analyze` calls the kernels when `HAS_NUMBA` is True and keeps the 0.4.31 NumPy / Python path otherwise. `SideChain.__init__` calls `_accel.warmup()`. `np.fft.rfft`, `np.log10`, `np.power(10, ...)` and `np.log2` stay on NumPy. Each candidate still owns a fresh 17-element float64 `x` array. Persistent scratch grows only by the length-`NCAND` / `NCAND+1` top-k buffers.
+- `bench_latency.py --quick` (seed 20261126, 2 s, Python 3.12.3, NumPy 2.5.5, numba 0.68.1), median / p95 / p99 / jit_sd ms and alloc peak median KiB versus 0.4.31 on the same box: closed-loop 48 kHz 0.576 / 1.381 / 1.610 / 0.344 / 5.1 -> 0.593 / 1.233 / 1.366 / 0.292 / 5.1; closed-loop 16 kHz 0.257 / 0.806 / 0.886 / 0.231 / 2.6 -> 0.249 / 0.598 / 0.630 / 0.145 / 2.6; notch 48 kHz 0.032 / 0.607 / 0.883 / 0.237 / 2.6 -> 0.035 / 0.362 / 0.535 / 0.132 / 2.6. Isolated `SideChain.push` hop time 280 -> 122 µs/frame at 48 kHz.
+- New `tests/test_sidechain_numba.py`: kernel and `analyze` output against the fallback (max `|diff| == 0.0`) on random frames and edge cases (top-window ties, boundary ties, NaN, bins `k=0/1/nb-1`, circular wrap of `run` / `birth_flux`, `n_strong`, multi-frame `push()` non-aliasing); `NullynEngine` SHA-256 at 48 kHz closed-loop, 16 kHz closed-loop and 48 kHz notch versus `NULLYN_NUMBA=0`; `warmup()` compiles the SideChain kernels when `HAS_NUMBA` is True. The suite goes from 653 to 684 tests.
+
 ## 0.4.31 — 2026-12-24
 
 `SideChain.analyze` selects the top `NCAND` peaks with a single-pass O(m) scan instead of the O(m²) `_peaks_tied` check from 0.4.30 (issue #110). Engine output is byte-identical.
