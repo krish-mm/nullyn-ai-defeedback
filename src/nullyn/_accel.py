@@ -1,4 +1,4 @@
-"""Optional numba accelerators for Levinson-Durbin, the notch cascade, and SideChain.
+"""Optional numba accelerators for Levinson-Durbin, the notch cascade, SideChain, and ClosedLoopAFC.
 
 Numba is an optional extra (``pip install nullyn[fast]``). When it is not
 installed, every public function here is a thin wrapper around the same SciPy
@@ -409,6 +409,122 @@ if HAS_NUMBA:
         width = float(right - left + 1)
         f_hz = kf * fs / nfft
         return phpr, subhr, ipmp, slope4, slope8, fstd, amstd, width, f_hz
+
+    @_NUMBA(cache=True, fastmath=False)
+    def afc_conj_into(Xs, out):
+        """Complex conjugate of 2-D complex128 ``Xs`` into ``out``."""
+        P = Xs.shape[0]
+        K = Xs.shape[1]
+        for p in range(P):
+            for k in range(K):
+                out[p, k] = np.conjugate(Xs[p, k])
+        return out
+
+    @_NUMBA(cache=True, fastmath=False)
+    def afc_col_sum_f64_into(Xp, out):
+        """Sequential column sum of 2-D float64 ``Xp`` along axis 0 into ``out``.
+
+        Matches ``np.sum(Xp, axis=0)`` for the AFC partition counts used here
+        (axis-0 reductions of a C-contiguous ``(P, K)`` array). The caller
+        keeps ``np.sum`` when ``P > 128``.
+        """
+        P = Xp.shape[0]
+        K = Xp.shape[1]
+        for k in range(K):
+            s = 0.0
+            for p in range(P):
+                s += Xp[p, k]
+            out[k] = s
+        return out
+
+    @_NUMBA(cache=True, fastmath=False)
+    def afc_nrm_add_into(nrm, add_val):
+        """In-place ``nrm[k] = (nrm[k] + add_val) + 1e-12``."""
+        K = nrm.shape[0]
+        for k in range(K):
+            nrm[k] = (nrm[k] + add_val) + 1e-12
+        return nrm
+
+    @_NUMBA(cache=True, fastmath=False)
+    def afc_adapt_update_into(W, R, mu):
+        """Fused ``W += mu * R`` without writing the scaled ``R`` back."""
+        P = W.shape[0]
+        K = W.shape[1]
+        for p in range(P):
+            for k in range(K):
+                # Complex ``W + R * mu`` matches ``R *= mu; W += R`` bit for
+                # bit, including signed zeros. Reconstructing from real/imag
+                # in Numba can drop a -0.0 imaginary part.
+                W[p, k] = W[p, k] + R[p, k] * mu
+        return W
+
+    @_NUMBA(cache=True, fastmath=False)
+    def afc_yhat_sum_into(prod, out):
+        """Sequential column sum of 2-D complex128 ``prod`` along axis 0."""
+        P = prod.shape[0]
+        K = prod.shape[1]
+        for k in range(K):
+            sr = 0.0
+            si = 0.0
+            for p in range(P):
+                z = prod[p, k]
+                sr += z.real
+                si += z.imag
+            out[k] = sr + 1j * si
+        return out
+
+    @_NUMBA(cache=True, fastmath=False)
+    def afc_ltp_best_lag(seg, c, corr_len, sq):
+        """Fused LTP energy / score scan. Returns ``(best_j, best_sc, best_den)``.
+
+        ``sq[0] = 0.0`` and ``sq[1:]`` is the cumulative sum of ``seg[i]*seg[i]``.
+        Lag ``j`` uses the reversed window energy
+        ``d = (sq[idx + corr_len] - sq[idx]) + 1e-12`` with
+        ``idx = (m_den - 1) - j``. Score is ``(cj * cj) / d`` when ``cj > 0``,
+        else ``0.0``. The first strict argmax is kept.
+
+        ``best_j == -1`` when ``m == 0`` or any NaN appears in ``c`` / ``d`` /
+        the score, so the caller can fall back to the NumPy path (``np.argmax``
+        returns the first NaN).
+        """
+        nseg = seg.shape[0]
+        sq[0] = 0.0
+        acc = 0.0
+        for i in range(nseg):
+            v = seg[i]
+            acc = acc + v * v
+            sq[i + 1] = acc
+        m_den = (nseg + 1) - corr_len
+        nc = c.shape[0]
+        m = nc if nc < m_den else m_den
+        if m <= 0 or m_den <= 0:
+            return -1, 0.0, 0.0
+        best_j = 0
+        best_sc = 0.0
+        best_den = 0.0
+        saw_nan = False
+        for j in range(m):
+            idx = (m_den - 1) - j
+            d = (sq[idx + corr_len] - sq[idx]) + 1e-12
+            cj = c[j]
+            if cj != cj or d != d:
+                saw_nan = True
+            if cj > 0.0:
+                sc = (cj * cj) / d
+            else:
+                sc = 0.0
+            if sc != sc:
+                saw_nan = True
+            if j == 0:
+                best_sc = sc
+                best_den = d
+            elif sc > best_sc:
+                best_j = j
+                best_sc = sc
+                best_den = d
+        if saw_nan:
+            return -1, best_sc, best_den
+        return best_j, best_sc, best_den
 else:
     _levinson_nb = None
     _sosfilt_nb = None
@@ -421,6 +537,12 @@ else:
     _std_le7_nb = None
     _std8_nb = None
     _extract_cand_core_nb = None
+    afc_conj_into = None
+    afc_col_sum_f64_into = None
+    afc_nrm_add_into = None
+    afc_adapt_update_into = None
+    afc_yhat_sum_into = None
+    afc_ltp_best_lag = None
 
 
 def levinson(r):
@@ -546,3 +668,22 @@ def warmup():
     _lv_nb(P, 10.0, nb)
     _extract_cand_core_nb(10, P, 0.0, nb, hist, pk_hist, fr_hist, 0, hist_len,
                           16000.0, 1024, fpos, x4, d4, x8, d8)
+    Xs = np.zeros((4, 8), dtype=np.complex128)
+    Xs[0, 0] = 1.0 + 2.0j
+    cXs = np.empty_like(Xs)
+    afc_conj_into(Xs, cXs)
+    Xp = np.ones((4, 8), dtype=np.float64)
+    nrm = np.empty(8, dtype=np.float64)
+    afc_col_sum_f64_into(Xp, nrm)
+    afc_nrm_add_into(nrm, 0.01)
+    W = np.zeros((4, 8), dtype=np.complex128)
+    R = np.ones((4, 8), dtype=np.complex128)
+    afc_adapt_update_into(W, R, 0.02)
+    prod = np.ones((4, 8), dtype=np.complex128)
+    yacc = np.empty(8, dtype=np.complex128)
+    afc_yhat_sum_into(prod, yacc)
+    seg = np.linspace(-0.2, 0.3, 24).astype(np.float64)
+    corr_len = 8
+    c = np.linspace(-0.1, 0.4, len(seg) - corr_len + 1).astype(np.float64)
+    sq = np.zeros(len(seg) + 1, dtype=np.float64)
+    afc_ltp_best_lag(seg, c, corr_len, sq)

@@ -4,6 +4,15 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.33 — 2026-12-26
+
+`ClosedLoopAFC` runs conjugate, partition column sums, the NLMS normaliser add, the fused filter update, the `_yhat` partition sum, and the LTP lag scan in optional Numba kernels (issue #114). Engine output is byte-identical.
+
+- `src/nullyn/_accel.py`: `afc_conj_into`, `afc_col_sum_f64_into`, `afc_nrm_add_into`, `afc_adapt_update_into`, `afc_yhat_sum_into` and `afc_ltp_best_lag` are `@njit(cache=True, fastmath=False)` kernels. Column sums walk axis 0 sequentially (the same values as `np.sum` / `np.add.reduce` on these `(P, K)` layouts). The update writes `W + R * mu` so signed zeros match `R *= mu; W += R` without storing the scaled `R`. `afc_ltp_best_lag` fills `sq` with the cumulative energy of `seg`, scores each reversed window, and returns the first strict argmax, or `best_j == -1` on `m == 0` or NaN so the caller can use the NumPy path. `warmup()` compiles the new kernels. `NULLYN_NUMBA=0` leaves them `None`.
+- `src/nullyn/closedloop/afc.py`: `_adapt_shared`, `_adapt`, `_yhat` and `_update_lpc` call the kernels when `HAS_NUMBA` is True. Column reductions stay on NumPy when `P > 128`. The pairwise mean of `_nrm` stays on `np.add.reduce`. `_adapt` still tiles `E / nrm` into the persistent `(P, B + 1)` `_vt` buffer and multiplies with `np.multiply(cXs, vt, out=_G)`. FFT calls, `np.convolve`, `levinson_scipy`, `np.multiply(X, W)`, `np.multiply(cXs, vt)`, and `np.divide(E, nrm)` stay on NumPy.
+- `bench_latency.py --quick` (seed 20261126, 2 s, Python 3.12.3, NumPy 2.5.5, numba 0.68.1), median / p95 / p99 / max / jit_sd ms and alloc peak median / max KiB: closed-loop 48 kHz 0.677 / 1.536 / 1.826 / 2.110 / 0.354 and 5.08 / 53.4; closed-loop 16 kHz 0.264 / 0.618 / 0.733 / 1.111 / 0.153 and 2.57 / 11.34. Per-block allocation stays at the 0.4.32 level.
+- New `tests/test_afc_numba.py` (39 cases): each kernel against the NumPy reference (`tobytes`) on `(P, K)` shapes `(1, 65)`, `(1, 193)`, `(64, 65)`, `(64, 193)`, plus signed zeros, `P > 128`, LTP ties, all `c <= 0`, NaN and `m == 0`; `warmup()`; ClosedLoopAFC and `NullynEngine` SHA-256 at 16 kHz and 48 kHz versus `NULLYN_NUMBA=0`. The v0.4.32 allocation ceilings in `tests/test_afc_block_scratch.py` and `tests/test_afc_fft_buffers.py` are unchanged. The suite goes from 684 to 723 tests.
+
 ## 0.4.32 — 2026-12-25
 
 `SideChain.analyze` runs peak detection, run / birth_flux tracking, top-k / `n_strong` selection and candidate core features in optional Numba kernels (issue #112). Engine output is byte-identical.
