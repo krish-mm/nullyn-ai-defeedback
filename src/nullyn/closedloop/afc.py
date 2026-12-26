@@ -28,7 +28,17 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from nullyn._accel import levinson_scipy as levinson, warmup as _accel_warmup
+from nullyn._accel import (
+    HAS_NUMBA,
+    afc_adapt_update_into,
+    afc_col_sum_f64_into,
+    afc_conj_into,
+    afc_ltp_best_lag,
+    afc_nrm_add_into,
+    afc_yhat_sum_into,
+    levinson_scipy as levinson,
+    warmup as _accel_warmup,
+)
 from scipy import fft as _sfft
 
 from ..constants import DEFAULT_BLOCK_MS, RESEARCH_FS
@@ -132,10 +142,9 @@ class ClosedLoopAFC:
         self._lag_win = np.exp(-0.5 * (0.01 * np.arange(lpc_order + 1)) ** 2)
         self._pad_e = np.zeros(2 * self.B)    # [0]*B + residual
         self._pad_x = np.empty(2 * self.B)    # previous block + new block
-        # E / nrm tiled over the P partitions (issue #81): multiplying by a
-        # (P, K) buffer avoids the 128 KiB buffer NumPy's iterator allocates
-        # for a stride-0 broadcast operand.
-        self._vt = np.empty((self.P, self.B + 1), dtype=complex)
+        # One row of E / nrm (issue #114). ``_adapt`` broadcasts this against
+        # conj(X) with ``vt[0:1]`` instead of tiling the row over P partitions.
+        self._vt = np.empty((1, self.B + 1), dtype=complex)
         # Scratch for _update_lpc (issue #82); same ufuncs, persistent outputs.
         self._lpc_w = np.empty(self.win)
         self._ltp_sq2 = np.empty(seg_len)
@@ -336,7 +345,10 @@ class ClosedLoopAFC:
             # Same products and the same partition-by-partition sum as
             # np.sum(X * W, axis=0), without the (P, K) temporary.
             np.multiply(self.X, W, out=self._prod)
-            np.add.reduce(self._prod, axis=0, out=self._yacc)
+            if HAS_NUMBA and self._prod.shape[0] <= 128:
+                afc_yhat_sum_into(self._prod, self._yacc)
+            else:
+                np.add.reduce(self._prod, axis=0, out=self._yacc)
             if out is not None:
                 # Write the length-2B inverse into the caller's buffer and
                 # return the overlap-save half. process() passes a persistent
@@ -364,15 +376,27 @@ class ClosedLoopAFC:
             # (P, K) temporaries per block.
             self._cXs = np.empty_like(Xs)
             self._G = np.empty_like(Xs)
-        np.conjugate(Xs, out=self._cXs)
+        if HAS_NUMBA:
+            afc_conj_into(Xs, self._cXs)
+        else:
+            np.conjugate(Xs, out=self._cXs)
         # ``nrm + delta_rel * mean(nrm) + 1e-12``, left to right. The mean
         # term is added first and 1e-12 second, the same float64 order as the
-        # allocating expression (issue #100).
-        np.sum(self.Xp, axis=0, out=self._nrm)
+        # allocating expression (issue #100). Sequential column sums match
+        # ``np.sum(..., axis=0)`` for P <= 128; larger P keeps NumPy.
+        if HAS_NUMBA and self.Xp.shape[0] <= 128:
+            afc_col_sum_f64_into(self.Xp, self._nrm)
+        else:
+            np.sum(self.Xp, axis=0, out=self._nrm)
         # Same float64 pairwise reduction as np.mean(_nrm), without the
-        # scalar-ufunc dispatch (issue #106).
-        self._nrm += self.delta_rel * (float(np.add.reduce(self._nrm)) / len(self._nrm))
-        self._nrm += 1e-12
+        # scalar-ufunc dispatch (issue #106). Kept on NumPy so K > 128 stays
+        # the pairwise mean.
+        add_val = self.delta_rel * (float(np.add.reduce(self._nrm)) / len(self._nrm))
+        if HAS_NUMBA:
+            afc_nrm_add_into(self._nrm, add_val)
+        else:
+            self._nrm += add_val
+            self._nrm += 1e-12
         return self._cXs, self._nrm
 
     def _adapt(self, W, mu, e, fir_state, shared=None):
@@ -398,8 +422,7 @@ class ClosedLoopAFC:
         cXs, nrm = shared if shared is not None else self._adapt_shared()
         vt = self._vt
         np.divide(E, nrm, out=vt[0])
-        vt[1:] = vt[0]
-        G = np.multiply(cXs, vt, out=self._G)
+        G = np.multiply(cXs, vt[0:1], out=self._G)
         if self._fft_out:
             # gt = irfft(G)[:, :B], then rfft of gt zero-padded to 2B. Write
             # the irfft into a persistent (P, 2B) buffer, zero its second
@@ -414,9 +437,13 @@ class ClosedLoopAFC:
             # rfft(n=2B) zero-pads exactly like concatenating zeros.
             R = np.fft.rfft(gt, n=2 * B, axis=1)
         # The in-place *= and += give the same values as W + mu * R without
-        # new (P, K) arrays.
-        R *= mu
-        W += R
+        # new (P, K) arrays. The Numba kernel fuses the same float64 ops
+        # without writing ``R *= mu`` back to memory.
+        if HAS_NUMBA:
+            afc_adapt_update_into(W, R, float(mu))
+        else:
+            R *= mu
+            W += R
         return W, fir_state
 
     def _probe_step(self, x):
@@ -660,34 +687,46 @@ class ClosedLoopAFC:
                 if n_full > left:
                     seg = res[-left:-right]
                     c = self._correlate_valid(seg, cur)[::-1]
-                    # sq[0] stays 0.0; sq[1:] is the running sum of seg ** 2.
-                    sq = self._ltp_sq
-                    np.cumsum(np.square(seg, out=self._ltp_sq2), out=sq[1:])
-                    den = np.subtract(sq[self.corr_len:], sq[:-self.corr_len],
-                                      out=self._ltp_den)[::-1]
-                    den += 1e-12
-                    n = min(len(c), len(den))
-                    c, den = c[:n], den[:n]
-                    m = n
-                    sc_buf = self._ltp_sc
-                    le_buf = self._ltp_le
-                    if (sc_buf is not None and le_buf is not None
-                            and m <= len(sc_buf) and m <= len(le_buf)):
-                        # Same values as np.where(c > 0, c * c / den, 0.0):
-                        # square, divide, then zero lags whose correlation
-                        # is not strictly positive.
-                        sc_ = sc_buf[:m]
-                        np.multiply(c, c, out=sc_)
-                        np.divide(sc_, den, out=sc_)
-                        le = le_buf[:m]
-                        np.less_equal(c, 0.0, out=le)
-                        sc_[le] = 0.0
-                    else:
-                        sc_ = np.where(c > 0, c * c / den, 0.0)
-                    j = int(np.argmax(sc_))
-                    best = float(sc_[j])
-                    T = self.lag_min + j
-                    bt = float(c[j] / den[j])
+                    used_nb = False
+                    if (HAS_NUMBA and afc_ltp_best_lag is not None
+                            and len(seg) + 1 <= len(self._ltp_sq)):
+                        best_j, best_sc, best_den = afc_ltp_best_lag(
+                            seg, c, self.corr_len, self._ltp_sq[:len(seg) + 1])
+                        if best_j >= 0:
+                            j = int(best_j)
+                            best = float(best_sc)
+                            T = self.lag_min + j
+                            bt = float(c[j] / best_den)
+                            used_nb = True
+                    if not used_nb:
+                        # sq[0] stays 0.0; sq[1:] is the running sum of seg ** 2.
+                        sq = self._ltp_sq
+                        np.cumsum(np.square(seg, out=self._ltp_sq2), out=sq[1:])
+                        den = np.subtract(sq[self.corr_len:], sq[:-self.corr_len],
+                                          out=self._ltp_den)[::-1]
+                        den += 1e-12
+                        n = min(len(c), len(den))
+                        c, den = c[:n], den[:n]
+                        m = n
+                        sc_buf = self._ltp_sc
+                        le_buf = self._ltp_le
+                        if (sc_buf is not None and le_buf is not None
+                                and m <= len(sc_buf) and m <= len(le_buf)):
+                            # Same values as np.where(c > 0, c * c / den, 0.0):
+                            # square, divide, then zero lags whose correlation
+                            # is not strictly positive.
+                            sc_ = sc_buf[:m]
+                            np.multiply(c, c, out=sc_)
+                            np.divide(sc_, den, out=sc_)
+                            le = le_buf[:m]
+                            np.less_equal(c, 0.0, out=le)
+                            sc_[le] = 0.0
+                        else:
+                            sc_ = np.where(c > 0, c * c / den, 0.0)
+                        j = int(np.argmax(sc_))
+                        best = float(sc_[j])
+                        T = self.lag_min + j
+                        bt = float(c[j] / den[j])
                     if T and best / (np.dot(cur, cur) + 1e-12) > 0.2:
                         lt_buf = self._ltp_lt
                         if lt_buf is not None and T < len(lt_buf):

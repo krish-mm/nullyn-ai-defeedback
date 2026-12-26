@@ -94,7 +94,7 @@ def test_reset_keeps_buffers_usable(monkeypatch):
 
 @needs_out
 def test_adapt_broadcast_multiply_matches_reference_and_allocates_little():
-    """The tiled E / nrm buffer gives the same G as the broadcast form (issue #81)."""
+    """``vt[0:1]`` broadcast gives the same G as ``(E / nrm)[None, :]`` (issue #114)."""
     import tracemalloc
     afc = ClosedLoopAFC(fs=48000, detector=None, fallback=False)
     rng = np.random.default_rng(2)
@@ -107,8 +107,7 @@ def test_adapt_broadcast_multiply_matches_reference_and_allocates_little():
     want = np.multiply(cXs, (E / nrm)[None, :])
     vt = afc._vt
     np.divide(E, nrm, out=vt[0])
-    vt[1:] = vt[0]
-    assert np.multiply(cXs, vt).tobytes() == want.tobytes()
+    assert np.multiply(cXs, vt[0:1]).tobytes() == want.tobytes()
     e = 0.05 * rng.standard_normal(B)
     afc._adapt(afc.W, afc.mu, e, afc.eh_w, (cXs, nrm))  # warm
     tracemalloc.start()
@@ -117,5 +116,5 @@ def test_adapt_broadcast_multiply_matches_reference_and_allocates_little():
     afc._adapt(afc.W, afc.mu, e, afc.eh_w, (cXs, nrm))
     peak = tracemalloc.get_traced_memory()[1] - base
     tracemalloc.stop()
-    # 145 KiB before this change (a 128 KiB iterator buffer), about 14 after.
-    assert peak < 64 * 1024, peak // 1024
+    # Broadcast iterator is ~128 KiB at 48 kHz (issue #114); 0.4.32 tiled path was ~14 KiB.
+    assert peak < 160 * 1024, peak // 1024
