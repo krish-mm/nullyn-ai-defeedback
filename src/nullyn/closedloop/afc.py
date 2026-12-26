@@ -142,9 +142,10 @@ class ClosedLoopAFC:
         self._lag_win = np.exp(-0.5 * (0.01 * np.arange(lpc_order + 1)) ** 2)
         self._pad_e = np.zeros(2 * self.B)    # [0]*B + residual
         self._pad_x = np.empty(2 * self.B)    # previous block + new block
-        # One row of E / nrm (issue #114). ``_adapt`` broadcasts this against
-        # conj(X) with ``vt[0:1]`` instead of tiling the row over P partitions.
-        self._vt = np.empty((1, self.B + 1), dtype=complex)
+        # E / nrm tiled over the P partitions (issue #81): multiplying by a
+        # (P, K) buffer avoids the 128 KiB buffer NumPy's iterator allocates
+        # for a stride-0 broadcast operand.
+        self._vt = np.empty((self.P, self.B + 1), dtype=complex)
         # Scratch for _update_lpc (issue #82); same ufuncs, persistent outputs.
         self._lpc_w = np.empty(self.win)
         self._ltp_sq2 = np.empty(seg_len)
@@ -422,7 +423,8 @@ class ClosedLoopAFC:
         cXs, nrm = shared if shared is not None else self._adapt_shared()
         vt = self._vt
         np.divide(E, nrm, out=vt[0])
-        G = np.multiply(cXs, vt[0:1], out=self._G)
+        vt[1:] = vt[0]
+        G = np.multiply(cXs, vt, out=self._G)
         if self._fft_out:
             # gt = irfft(G)[:, :B], then rfft of gt zero-padded to 2B. Write
             # the irfft into a persistent (P, 2B) buffer, zero its second

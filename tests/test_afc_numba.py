@@ -338,9 +338,9 @@ def test_warmup_compiles_afc_kernels():
     accel.afc_ltp_best_lag(seg, c, 4, sq)
 
 
-def test_vt_is_one_row():
+def test_vt_is_tiled_over_partitions():
     afc = ClosedLoopAFC(fs=48000, fallback=False, soundcheck_s=0.0)
-    assert afc._vt.shape == (1, afc.B + 1)
+    assert afc._vt.shape == (afc.P, afc.B + 1)
 
 
 def test_p_gt_128_uses_numpy_column_sum_and_matches_fallback():

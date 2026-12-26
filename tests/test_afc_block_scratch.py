@@ -366,11 +366,10 @@ def test_push_ref_allocation_bound(fs, bound_kib):
     not afc_mod._FFT_OUT,
     reason="numpy.fft out= needs NumPy 2.0: with NumPy 1.x push_ref and _adapt "
            "still allocate an rfft output per call")
-@pytest.mark.parametrize("fs, bound_kib", [(48000, 140), (16000, 72)])
+@pytest.mark.parametrize("fs, bound_kib", [(48000, 16), (16000, 6)])
 def test_adapt_shared_and_adapt_allocation_bound(fs, bound_kib):
-    # NumPy 2.5 after issue #114: max 129.5 KiB at 48 kHz and 66.8 KiB at 16 kHz.
-    # ``np.multiply(cXs, vt[0:1], out=_G)`` makes NumPy allocate a stride-0
-    # broadcast iterator (~128 KiB / ~64 KiB). Persistent ``_vt`` is one row.
+    # NumPy 2.5: max 14.3 KiB at 48 kHz and 5.4 KiB at 16 kHz
+    # (0.4.25 on the same box: 17.3 and 6.5 KiB).
     # NumPy 2.2 still allocates inside ``np.sum(..., out=)``, so the absolute
     # peak is that buffer; the scratch normaliser is still below the 0.4.25 sum.
     peaks = _block_peaks(fs, "adapt")
@@ -387,11 +386,10 @@ def test_adapt_shared_and_adapt_allocation_bound(fs, bound_kib):
     not afc_mod._FFT_OUT,
     reason="numpy.fft out= needs NumPy 2.0: with NumPy 1.x the adaptive filter's "
            "FFTs allocate on the order of 100 KiB per block")
-@pytest.mark.parametrize("fs, med_kib, max_kib", [(48000, 140, 150), (16000, 75, 80)])
+@pytest.mark.parametrize("fs, med_kib, max_kib", [(48000, 28, 66), (16000, 11, 21)])
 def test_whole_block_allocation_bound(fs, med_kib, max_kib):
     # Steady-state blocks (the median) drop; the max is an LPC block and barely moves.
-    # NumPy 2.5 after issue #114: median/max 129.7/129.8 KiB at 48 kHz and
-    # 67.1/67.1 KiB at 16 kHz. The peak is the broadcast iterator in ``_adapt``.
+    # NumPy 2.5: median/max 25.7/64.9 KiB at 48 kHz and 9.8/20.2 KiB at 16 kHz.
     # 0.4.25 engine.process on the same box: 30.4/66.4 and 11.5/20.8 KiB.
     # On NumPy 2.2 the ``np.sum(out=)`` reduction buffer is the peak for both
     # this code and the 0.4.25 expression, so the ceiling would not move.
