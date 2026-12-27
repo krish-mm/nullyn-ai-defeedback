@@ -389,6 +389,7 @@ def test_fallback_kernels_are_none_without_numba():
         "assert a.afc_nrm_add_into is None\n"
         "assert a.afc_adapt_update_into is None\n"
         "assert a.afc_yhat_sum_into is None\n"
+        "assert a.afc_autocorr_lags_into is None\n"
         "assert a.afc_ltp_best_lag is None\n"
         "assert a.warmup() is None\n"
         "print('ok')\n"
