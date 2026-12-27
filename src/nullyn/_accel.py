@@ -474,6 +474,18 @@ if HAS_NUMBA:
         return out
 
     @_NUMBA(cache=True, fastmath=False)
+    def afc_autocorr_lags_into(w, rr, ordp1):
+        """LPC autocorrelation lags 0..ordp1-1 of window ``w`` into ``rr``.
+
+        Each lag is ``np.dot(w[:n - k], w[k:])``, the same products as the
+        Python loop in ``ClosedLoopAFC._update_lpc``.
+        """
+        n = w.shape[0]
+        for k in range(ordp1):
+            rr[k] = np.dot(w[:n - k], w[k:])
+        return rr
+
+    @_NUMBA(cache=True, fastmath=False)
     def afc_ltp_best_lag(seg, c, corr_len, sq):
         """Fused LTP energy / score scan. Returns ``(best_j, best_sc, best_den)``.
 
@@ -542,6 +554,7 @@ else:
     afc_nrm_add_into = None
     afc_adapt_update_into = None
     afc_yhat_sum_into = None
+    afc_autocorr_lags_into = None
     afc_ltp_best_lag = None
 
 
@@ -682,6 +695,11 @@ def warmup():
     prod = np.ones((4, 8), dtype=np.complex128)
     yacc = np.empty(8, dtype=np.complex128)
     afc_yhat_sum_into(prod, yacc)
+    w1024 = np.linspace(-0.2, 0.3, 1024).astype(np.float64)
+    w3072 = np.linspace(-0.15, 0.25, 3072).astype(np.float64)
+    rr = np.empty(17, dtype=np.float64)
+    afc_autocorr_lags_into(w1024, rr, 17)
+    afc_autocorr_lags_into(w3072, rr, 17)
     seg = np.linspace(-0.2, 0.3, 24).astype(np.float64)
     corr_len = 8
     c = np.linspace(-0.1, 0.4, len(seg) - corr_len + 1).astype(np.float64)

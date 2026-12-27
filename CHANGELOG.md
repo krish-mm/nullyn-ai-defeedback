@@ -4,6 +4,14 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.34 — 2026-12-27
+
+`ClosedLoopAFC._update_lpc` computes the LPC autocorrelation lags in an optional Numba kernel (issue #116). Engine output is byte-identical.
+
+- `src/nullyn/_accel.py`: `afc_autocorr_lags_into(w, rr, ordp1)` is a `@njit(cache=True, fastmath=False)` kernel. Each lag is `np.dot(w[:n - k], w[k:])`, the same products as the Python loop. `warmup()` compiles the kernel on the 1024- and 3072-sample LPC windows. `NULLYN_NUMBA=0` leaves it `None`.
+- `src/nullyn/closedloop/afc.py`: `_update_lpc` calls the kernel when `HAS_NUMBA` is True and keeps the Python loop otherwise. Levinson stays on SciPy `solve_toeplitz` (issue #13). FFT backends and the rest of the audio path are unchanged.
+- New `tests/test_afc_autocorr_numba.py` (12 cases): kernel output `np.array_equal` to the Python loop on random windows of length 3072 and 1024 (order 16), plus zeros and tiny-magnitude windows; `warmup()`; `_update_lpc` lags after the lag window; `NullynEngine` closed-loop SHA-256 at 16 kHz and 48 kHz versus `NULLYN_NUMBA=0`. Kernel cases skip when Numba is unavailable. The suite goes from 723 to 735 tests.
+
 ## 0.4.33 — 2026-12-26
 
 `ClosedLoopAFC` runs conjugate, partition column sums, the NLMS normaliser add, the fused filter update, the `_yhat` partition sum, and the LTP lag scan in optional Numba kernels (issue #114). Engine output is byte-identical.

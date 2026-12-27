@@ -31,6 +31,7 @@ import numpy as np
 from nullyn._accel import (
     HAS_NUMBA,
     afc_adapt_update_into,
+    afc_autocorr_lags_into,
     afc_col_sum_f64_into,
     afc_conj_into,
     afc_ltp_best_lag,
@@ -657,8 +658,11 @@ class ClosedLoopAFC:
         # and give the same values (each lag is the same dot product).
         n = len(w)
         rr = self._lpc_rr
-        for k in range(self.ord + 1):
-            rr[k] = np.dot(w[:n - k], w[k:])
+        if HAS_NUMBA:
+            afc_autocorr_lags_into(w, rr, self.ord + 1)
+        else:
+            for k in range(self.ord + 1):
+                rr[k] = np.dot(w[:n - k], w[k:])
         if rr[0] > 1e-12:
             rr *= self._lag_win
             rr[0] *= 1.0001
