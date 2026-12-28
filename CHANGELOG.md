@@ -4,6 +4,13 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.35 — 2026-12-28
+
+`warmup()` also compiles the reversed-view signature of the `afc_ltp_best_lag` Numba kernel, so the first LPC/LTP update no longer JITs inside the audio callback (issue #118). Engine output is byte-identical.
+
+- `src/nullyn/_accel.py`: `ClosedLoopAFC._update_lpc` calls `afc_ltp_best_lag(seg, c, corr_len, sq)` with `c = correlation[::-1]`, a reversed negative-stride view that Numba compiles as a separate signature (`Array(float64, 1, 'A')`) from the C-contiguous array used by the existing warmup call. `warmup()` now calls the kernel once more with `c[::-1]`, so both signatures are compiled when the engine is constructed. The audio path is unchanged. `NULLYN_NUMBA=0` is unaffected.
+- New `tests/test_warmup_ltp_signature.py` (10 cases): after `warmup()`, `NullynEngine` construction and `ClosedLoopAFC` construction (16, 44.1 and 48 kHz), `afc_ltp_best_lag.signatures` includes the reversed-view layout; the reversed-view call matches the contiguous copy; a subprocess checks that processing adds no new signature; `warmup()` is a no-op with `NULLYN_NUMBA=0`. Kernel cases skip when Numba is unavailable. The suite goes from 735 to 745 tests.
+
 ## 0.4.34 — 2026-12-27
 
 `ClosedLoopAFC._update_lpc` computes the LPC autocorrelation lags in an optional Numba kernel (issue #116). Engine output is byte-identical.
