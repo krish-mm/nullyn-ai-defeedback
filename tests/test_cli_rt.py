@@ -82,6 +82,11 @@ def make_fake_sd(devices=DEVICES, default=(0, 1), n_blocks=6, latency=FakeStream
         _Stream.latency = latency
 
     sd.query_devices = query_devices
+    sd.query_hostapis = lambda index=None: (
+        [{"name": "FakeHost"}, {"name": "FakeHost2"}]
+        if index is None
+        else [{"name": "FakeHost"}, {"name": "FakeHost2"}][int(index)]
+    )
     sd.Stream = lambda **kw: _Stream(sd, **kw)
     return sd
 
@@ -117,6 +122,7 @@ def test_device_table_rows_and_default_marks(fake_sd):
     assert rows[0]["mark"] == "" and rows[1]["mark"] == ""
     assert (rows[3]["in"], rows[3]["out"]) == (18, 20)
     assert rows[4]["default_sr"] == 44100.0 and rows[4]["host"] == 1
+    assert rows[3]["host_name"] == "FakeHost" and rows[4]["host_name"] == "FakeHost2"
 
 
 @pytest.mark.parametrize("argv", [["list-devices"], ["rt", "--list-devices"]])
@@ -124,10 +130,10 @@ def test_list_devices_prints_table(argv, fake_sd, capsys):
     assert cli.main(argv) == 0
     out = capsys.readouterr().out.splitlines()
     assert out[0] == "audio devices (PortAudio via sounddevice)"
-    assert out[1].split() == ["id", "in", "out", "name"]
-    assert out[2] == "   0    2    0  Built-in Microphone  [default in]"
-    assert out[3] == "   1    0    2  Built-in Output  [default out]"
-    assert out[5] == "   3   18   20  Scarlett 18i20 USB"
+    assert out[1].split() == ["id", "in", "out", "sr", "host", "name"]
+    assert out[2] == "   0    2    0   48000  FakeHost          Built-in Microphone  [default in]"
+    assert out[3] == "   1    0    2   48000  FakeHost          Built-in Output  [default out]"
+    assert out[5] == "   3   18   20   48000  FakeHost          Scarlett 18i20 USB"
     assert len(out) == 2 + len(DEVICES)
     assert fake_sd.streams == []
 

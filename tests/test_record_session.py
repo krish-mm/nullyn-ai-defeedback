@@ -168,6 +168,26 @@ def test_closed_loop_with_reference_channel(run):
     assert sd.streams[0].kw["blocksize"] == 192  # the engine block, no FIFO delay
 
 
+def test_channel_beyond_the_device_is_rejected_before_the_stream_opens(tmp_path, monkeypatch):
+    sd = make_fake_sd()
+    monkeypatch.setitem(sys.modules, "sounddevice", sd)
+    out = tmp_path / "s.csv"
+    mod = load_script()
+    with pytest.raises(SystemExit, match="has 2 input channels; need at least 3"):
+        mod.main(["-o", str(out), "--mic-channel", "3"])
+    assert sd.streams == [] and not out.exists()
+
+
+def test_same_mic_and_ref_channel_is_rejected(tmp_path, monkeypatch):
+    sd = make_fake_sd()
+    monkeypatch.setitem(sys.modules, "sounddevice", sd)
+    out = tmp_path / "s.csv"
+    mod = load_script()
+    with pytest.raises(SystemExit, match="must be different"):
+        mod.main(["-o", str(out), "--mic-channel", "1", "--ref-channel", "1"])
+    assert sd.streams == [] and not out.exists()
+
+
 @pytest.mark.parametrize("flag", ["--mic-channel", "--ref-channel", "--output-channel"])
 def test_channel_below_one_is_rejected_before_anything_opens(flag, run, tmp_path, monkeypatch):
     sd = make_fake_sd()

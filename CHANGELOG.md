@@ -4,6 +4,15 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.36 — 2026-12-29
+
+The v1 laptop path can select a Dante Virtual Soundcard-style multichannel OS audio device and map mic, speaker-feed reference, and output channels (issue #120, software slice of #49). Engine output is byte-identical. DVS and Dante latency are not yet measured.
+
+- `nullyn list-devices` prints default sample rate and PortAudio host API, so an ASIO or Core Audio multichannel device can be told apart from Windows WDM stereo pairs.
+- `nullyn rt --device` selects one duplex device for input and output. `--all-channels` opens the device maxima when a driver refuses a partial open. `--mic-channel` and `--ref-channel` must be different. `scripts/record_session.py` uses the same device, channel-count, and sample-rate checks.
+- New `tests/test_dvs_multichannel.py` drives a fake 64-channel device (Standard DVS count at 48 kHz on Audinate's compare page): duplex mapping, high channel numbers, `--all-channels`, WDM-style split receive/transmit pairs, start-up errors, and a sample-rate warning. Mapped-channel output matches `NullynEngine.process`. This is a simulation, not a DVS measurement.
+- Setup notes with official Audinate citations: `docs/dvs-laptop-setup.md`. Parent evaluation issue #49 stays open. The suite goes from 745 to 760 tests.
+
 ## 0.4.35 — 2026-12-28
 
 `warmup()` also compiles the reversed-view signature of the `afc_ltp_best_lag` Numba kernel, so the first LPC/LTP update no longer JITs inside the audio callback (issue #118). Engine output is byte-identical.

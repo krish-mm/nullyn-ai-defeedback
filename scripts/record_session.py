@@ -41,8 +41,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import numpy as np
 
-from nullyn.cli import (_resolve_device, _require_sounddevice, parse_latency,
-                        resolve_blocksize, validate_channels)
+from nullyn.cli import (_require_sounddevice, parse_latency, resolve_blocksize,
+                        resolve_rt_devices, stream_channel_counts,
+                        validate_channels, warn_device_samplerate)
 from nullyn.engine import NullynEngine
 from nullyn.features import SideChain
 from nullyn.notch import NullynV0
@@ -56,11 +57,15 @@ def _iso_now():
 def main(argv=None):
     p = argparse.ArgumentParser(description="Record a Nullyn AI room-test session to CSV.")
     p.add_argument("-o", "--output", default="session_log.csv")
+    p.add_argument("--device",
+                   help="duplex device index or name substring; sets both input and output")
     p.add_argument("--input-device")
     p.add_argument("--output-device")
     p.add_argument("--mic-channel", type=int, default=1)
     p.add_argument("--ref-channel", type=int, default=None)
     p.add_argument("--output-channel", type=int, default=1)
+    p.add_argument("--all-channels", action="store_true",
+                   help="open every input and output channel the device reports")
     p.add_argument("--blocksize", type=int, default=None,
                    help="callback block (default: engine block with a reference, else 128)")
     p.add_argument("--latency", default="low", help="PortAudio latency hint: low, high, or seconds")
@@ -78,8 +83,7 @@ def main(argv=None):
         raise SystemExit("--samplerate must be positive")
 
     sd = _require_sounddevice()
-    in_dev = _resolve_device(sd, args.input_device, "input")
-    out_dev = _resolve_device(sd, args.output_device, "output")
+    in_dev, out_dev = resolve_rt_devices(sd, args)
     fs = int(args.samplerate)
     mic_ch = int(args.mic_channel)
     ref_ch = args.ref_channel
@@ -121,8 +125,15 @@ def main(argv=None):
 
     in_info = sd.query_devices(in_dev if in_dev is not None else sd.default.device[0])
     out_info = sd.query_devices(out_dev if out_dev is not None else sd.default.device[1])
-    n_in = max(mic_ch, ref_ch or 1)
-    n_out = max(out_ch, 2 if out_info["max_output_channels"] >= 2 else 1)
+    n_in, n_out = stream_channel_counts(
+        in_info, out_info, mic_ch, ref_ch, out_ch,
+        all_channels=getattr(args, "all_channels", False),
+    )
+    warn_device_samplerate(in_info, fs, "input")
+    in_idx = in_dev if in_dev is not None else sd.default.device[0]
+    out_idx = out_dev if out_dev is not None else sd.default.device[1]
+    if in_idx != out_idx:
+        warn_device_samplerate(out_info, fs, "output")
 
     def callback(indata, outdata, frames, time_info, status):
         started = time.perf_counter()
