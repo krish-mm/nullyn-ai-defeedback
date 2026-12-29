@@ -705,3 +705,7 @@ def warmup():
     c = np.linspace(-0.1, 0.4, len(seg) - corr_len + 1).astype(np.float64)
     sq = np.zeros(len(seg) + 1, dtype=np.float64)
     afc_ltp_best_lag(seg, c, corr_len, sq)
+    # _update_lpc passes c = correlation[::-1], a reversed (negative-stride)
+    # view, which Numba compiles as a separate signature. Compile it here so
+    # the first LPC/LTP update does not JIT inside the audio callback.
+    afc_ltp_best_lag(seg, c[::-1], corr_len, sq)
