@@ -186,6 +186,14 @@ python scripts/record_session.py -o session_log.csv \
 During the session: `g 3` logs a +3 dB gain step, `h` logs that a howl was
 heard, `c` logs that it cleared, `m` adds a note, `q` quits.
 
+A Dante Virtual Soundcard-style multichannel device uses the same CLI:
+`--device` selects one duplex interface, and `--mic-channel` /
+`--ref-channel` / `--output-channel` pick the mapped channels. Host API
+and default sample rate are on `nullyn rt --list-devices`. Setup notes,
+with official Audinate citations, are in
+[`docs/dvs-laptop-setup.md`](docs/dvs-laptop-setup.md). DVS and Dante
+end-to-end latency are **not yet measured**.
+
 ## Hardware to try it
 
 You need an interface with **at least one XLR microphone input** and a
@@ -387,6 +395,7 @@ src/nullyn/              installable package
   closedloop/            PEM-prewhitened adaptive canceller (optional)
   data/                  packed v0 / v0.1 weights and classic thresholds
 scripts/record_session.py
+docs/dvs-laptop-setup.md      v1 path through a DVS-style multichannel device
 scripts/benchmark_cpu.py
 scripts/bench_latency.py     seeded closed-loop latency benchmark (median/p95/p99/max, jitter)
 scripts/profile_hotspots.py  per-stage timers and cProfile
