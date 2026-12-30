@@ -4,6 +4,14 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.37 — 2026-12-30
+
+New offline latency probe and a latency-budget note for candidate Dante paths (issue #122, software slice of #57). Engine output is byte-identical. Dante end-to-end latency is not yet measured.
+
+- `scripts/latency_probe.py generate` writes a repeatable mono probe WAV. `analyze` estimates the delay between a direct channel and a return channel recorded in one multichannel file, and rejects missing, weak, ambiguous, clipped, or nonfinite signals. The caller must label the file as simulated or captured.
+- New `docs/dante-latency-budget.md` describes the DVS, Dante Via, Pro S1, Brooklyn 3, and Dante Embedded Platform paths, the measurement procedure, and quoting rules, with official Audinate sources. Parent issue #57 stays open.
+- New `tests/test_latency_probe.py` (38 cases) uses synthetic recordings only. The suite goes from 760 to 798 tests.
+
 ## 0.4.36 — 2026-12-29
 
 The v1 laptop path can select a Dante Virtual Soundcard-style multichannel OS audio device and map mic, speaker-feed reference, and output channels (issue #120, software slice of #49). Engine output is byte-identical. DVS and Dante latency are not yet measured.

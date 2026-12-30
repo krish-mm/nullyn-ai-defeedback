@@ -147,3 +147,6 @@ prints are not a Dante path measurement.
 
 When a licensed laptop and a Dante rig are available, run the measurement
 tasks on #49. Do not close #49 from this software slice.
+
+For the latency terms of each candidate path and a procedure for analyzing
+a recorded probe, see [`dante-latency-budget.md`](dante-latency-budget.md).

@@ -192,7 +192,9 @@ A Dante Virtual Soundcard-style multichannel device uses the same CLI:
 and default sample rate are on `nullyn rt --list-devices`. Setup notes,
 with official Audinate citations, are in
 [`docs/dvs-laptop-setup.md`](docs/dvs-laptop-setup.md). DVS and Dante
-end-to-end latency are **not yet measured**.
+end-to-end latency are **not yet measured**. The latency budget and the
+offline probe for analyzing latency recordings are in
+[`docs/dante-latency-budget.md`](docs/dante-latency-budget.md).
 
 ## Hardware to try it
 
@@ -396,6 +398,8 @@ src/nullyn/              installable package
   data/                  packed v0 / v0.1 weights and classic thresholds
 scripts/record_session.py
 docs/dvs-laptop-setup.md      v1 path through a DVS-style multichannel device
+docs/dante-latency-budget.md  candidate Dante paths and offline latency probe
+scripts/latency_probe.py     generate a probe and analyze a latency recording
 scripts/benchmark_cpu.py
 scripts/bench_latency.py     seeded closed-loop latency benchmark (median/p95/p99/max, jitter)
 scripts/profile_hotspots.py  per-stage timers and cProfile
