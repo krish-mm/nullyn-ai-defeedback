@@ -314,6 +314,18 @@ def cmd_rt(args):
     if args.list_devices:
         return cmd_list_devices()
     validate_channels(args.mic_channel, args.ref_channel, args.output_channel)
+    failsafe_mode = getattr(args, "failsafe", None)
+    watchdog_timeout = getattr(args, "watchdog_timeout", None)
+    if failsafe_mode is None and watchdog_timeout is not None:
+        raise SystemExit("--watchdog-timeout requires --failsafe mute or --failsafe dry")
+    if failsafe_mode is not None:
+        from .failsafe import DEFAULT_TIMEOUT_S, validate_timeout
+        if watchdog_timeout is None:
+            watchdog_timeout = DEFAULT_TIMEOUT_S
+        try:
+            watchdog_timeout = validate_timeout(watchdog_timeout)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
 
     in_dev, out_dev = resolve_rt_devices(sd, args)
     fs = int(args.samplerate)
@@ -347,6 +359,15 @@ def cmd_rt(args):
 
     t0 = time.perf_counter()
     callback = RtCallback(engine, blocksize, mic_ch, ref_ch, out_ch)
+    guard = None
+    if failsafe_mode is not None:
+        from .failsafe import FailsafeCallback
+        try:
+            validate_timeout(watchdog_timeout, blocksize, fs)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        guard = FailsafeCallback(callback, mode=failsafe_mode, timeout=watchdog_timeout)
+        callback = guard
     if getattr(args, "priority", False):
         ok = apply_thread_priority_hint()
         print("  thread-priority hint: "
@@ -359,15 +380,19 @@ def cmd_rt(args):
         apply_gc_freeze()
 
     device = (in_dev, out_dev)
-    stream = sd.Stream(
-        samplerate=fs,
-        blocksize=blocksize,
-        device=device,
-        channels=(in_channels, out_channels),
-        dtype="float32",
-        callback=callback,
-        latency=latency,
-    )
+
+    def open_stream():
+        return sd.Stream(
+            samplerate=fs,
+            blocksize=blocksize,
+            device=device,
+            channels=(in_channels, out_channels),
+            dtype="float32",
+            callback=callback,
+            latency=latency,
+        )
+
+    stream = open_stream() if guard is None else None
     buf_ms = 1000.0 * blocksize / fs
     print("Nullyn AI real-time (v1 laptop prototype)")
     print(f"  input device:  {in_info['name']}  (mic ch {mic_ch}"
@@ -389,34 +414,60 @@ def cmd_rt(args):
     else:
         print("  engine FIFO delay: 0 samples")
     print(f"  mode: {mode}, detector: {args.detector}")
+    if guard is not None:
+        print(f"  failsafe: {guard.mode}, watchdog timeout {guard.timeout:g} s "
+              "(software fallback on the same stream; see docs/dante-failsafe.md)")
     print("  Ctrl-C to stop.")
+    if guard is not None:
+        from .failsafe import run_guarded
+        status_code = run_guarded(
+            guard,
+            open_stream,
+            lambda st: _print_rt_start(st, buf_ms),
+            lambda: _print_rt_status(callback, buf_ms),
+        )
+        _print_rt_summary(callback, t0)
+        return status_code
     with stream:
-        # Sounddevice reports stream.latency as seconds (in, out) when available.
-        try:
-            lat = stream.latency
-            if isinstance(lat, (tuple, list)) and len(lat) == 2:
-                print(f"  PortAudio reported latency: in {lat[0]*1e3:.2f} ms, "
-                      f"out {lat[1]*1e3:.2f} ms, "
-                      f"round-trip (reported) {(lat[0]+lat[1])*1e3:.2f} ms")
-            else:
-                print(f"  PortAudio reported latency: {lat}")
-        except Exception as exc:
-            print(f"  PortAudio reported latency: unavailable ({exc})")
-        print(f"  callback buffer latency (blocksize/fs): {buf_ms:.2f} ms  "
-              "[this is not a measured analog-to-analog figure]")
+        _print_rt_start(stream, buf_ms)
         try:
             while True:
                 time.sleep(1.0)
-                arr = callback.last_times(200) * 1e3
-                if arr.size:
-                    print(
-                        f"  callback CPU: median {np.median(arr):.3f} ms, "
-                        f"p95 {np.percentile(arr, 95):.3f} ms, "
-                        f"max {arr.max():.3f} ms  / {buf_ms:.2f} ms budget; "
-                        f"xruns in/out {callback.xruns['i']}/{callback.xruns['o']}"
-                    )
+                _print_rt_status(callback, buf_ms)
         except KeyboardInterrupt:
             print("\nstopped.")
+    _print_rt_summary(callback, t0)
+    return 0
+
+
+def _print_rt_start(stream, buf_ms):
+    # Sounddevice reports stream.latency as seconds (in, out) when available.
+    try:
+        lat = stream.latency
+        if isinstance(lat, (tuple, list)) and len(lat) == 2:
+            print(f"  PortAudio reported latency: in {lat[0]*1e3:.2f} ms, "
+                  f"out {lat[1]*1e3:.2f} ms, "
+                  f"round-trip (reported) {(lat[0]+lat[1])*1e3:.2f} ms")
+        else:
+            print(f"  PortAudio reported latency: {lat}")
+    except Exception as exc:
+        print(f"  PortAudio reported latency: unavailable ({exc})")
+    print(f"  callback buffer latency (blocksize/fs): {buf_ms:.2f} ms  "
+          "[this is not a measured analog-to-analog figure]")
+
+
+def _print_rt_status(callback, buf_ms):
+    arr = callback.last_times(200) * 1e3
+    if arr.size:
+        print(
+            f"  callback CPU: median {np.median(arr):.3f} ms, "
+            f"p95 {np.percentile(arr, 95):.3f} ms, "
+            f"max {arr.max():.3f} ms  / {buf_ms:.2f} ms budget; "
+            f"xruns in/out {callback.xruns['i']}/{callback.xruns['o']}"
+        )
+
+
+def _print_rt_summary(callback, t0):
     arr = callback.last_times() * 1e3
     if arr.size:
         print(
@@ -427,7 +478,6 @@ def cmd_rt(args):
             f"p95 {np.percentile(arr, 95):.3f} ms, max {arr.max():.3f} ms"
         )
         print("this is callback CPU time, not analog round-trip latency.")
-    return 0
 
 
 def cmd_demo(args):
@@ -493,6 +543,14 @@ def build_parser():
     sp.add_argument("--gc-freeze", action="store_true",
                     help="freeze the Python GC after start-up (optional laptop hint; "
                          "no gain was measured on the shared development box)")
+    sp.add_argument("--failsafe", choices=("mute", "dry"), default=None,
+                    help="opt-in watchdog; on a processing, output, or stream fault, latch "
+                         "and output silence (mute) or the current unprocessed microphone "
+                         "input (dry), then close the stream and exit with status 1. "
+                         "dry audio has no feedback suppression")
+    sp.add_argument("--watchdog-timeout", type=float, default=None,
+                    help="seconds without a completed callback before --failsafe trips "
+                         "(default 0.5; provisional software setting)")
     sp.add_argument("--priority", action="store_true",
                     help="best-effort niceness bump (nice -10); ignored if the OS refuses. "
                          "Optional, not required for correct audio")

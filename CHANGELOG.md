@@ -4,6 +4,14 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.38 — 2026-12-31
+
+`nullyn rt` has an opt-in software watchdog and fault fallback (issue #124, software slice of #66). Engine output is byte-identical. Fail-over on real devices and Dante networks is not yet measured.
+
+- `--failsafe mute` or `--failsafe dry` latches a fallback after a processing error, invalid output, stalled callbacks, or a lost stream. The default callback is unchanged. Any session with a latched fault exits with status 1.
+- New `docs/dante-failsafe.md` documents the provisional failure policy and operator fallback, with official Audinate sources. Parent issue #66 stays open.
+- New `tests/test_rt_failsafe.py` (45 cases) uses simulated faults only. The suite goes from 798 to 843 tests.
+
 ## 0.4.37 — 2026-12-30
 
 New offline latency probe and a latency-budget note for candidate Dante paths (issue #122, software slice of #57). Engine output is byte-identical. Dante end-to-end latency is not yet measured.
