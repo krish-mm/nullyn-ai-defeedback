@@ -200,6 +200,10 @@ The optional `nullyn rt --failsafe mute` or `--failsafe dry` adds a
 software watchdog that latches a fallback after a fault. See
 [`docs/dante-failsafe.md`](docs/dante-failsafe.md).
 
+The optional `nullyn rt --strict-samplerate` refuses to start, or stops and
+mutes, when the reported sample rates disagree. See
+[`docs/dante-clocking.md`](docs/dante-clocking.md).
+
 ## Hardware to try it
 
 You need an interface with **at least one XLR microphone input** and a
@@ -404,6 +408,7 @@ scripts/record_session.py
 docs/dvs-laptop-setup.md      v1 path through a DVS-style multichannel device
 docs/dante-latency-budget.md  candidate Dante paths and offline latency probe
 docs/dante-failsafe.md        opt-in watchdog and fail-safe policy
+docs/dante-clocking.md        opt-in sample-rate guard and clocking policy
 scripts/latency_probe.py     generate a probe and analyze a latency recording
 scripts/benchmark_cpu.py
 scripts/bench_latency.py     seeded closed-loop latency benchmark (median/p95/p99/max, jitter)

@@ -340,6 +340,13 @@ def cmd_rt(args):
         all_channels=getattr(args, "all_channels", False),
     )
 
+    expected_rate = getattr(args, "expected_samplerate", None)
+    strict_rate = bool(getattr(args, "strict_samplerate", False)) or expected_rate is not None
+    if strict_rate:
+        from .samplerate import RateGuardCallback, check_engine, preflight
+        preflight(sd, fs, in_info, out_info, in_dev, out_dev, in_channels, out_channels,
+                  expected=expected_rate)
+
     mode = args.mode
     if mode == "auto" and ref_ch is None:
         mode = "notch"
@@ -352,6 +359,9 @@ def cmd_rt(args):
         detector=args.detector,
         soundcheck_s=args.soundcheck or 0.0,
     )
+
+    if strict_rate:
+        check_engine(engine, fs)
 
     use_ref = mode in ("closedloop", "auto") and ref_ch is not None
     blocksize, fifo_delay = resolve_blocksize(engine, args.blocksize, use_ref)
@@ -368,6 +378,10 @@ def cmd_rt(args):
             raise SystemExit(str(exc)) from None
         guard = FailsafeCallback(callback, mode=failsafe_mode, timeout=watchdog_timeout)
         callback = guard
+    rate_guard = None
+    if strict_rate:
+        rate_guard = RateGuardCallback(callback, fs)
+        callback = rate_guard
     if getattr(args, "priority", False):
         ok = apply_thread_priority_hint()
         print("  thread-priority hint: "
@@ -417,17 +431,33 @@ def cmd_rt(args):
     if guard is not None:
         print(f"  failsafe: {guard.mode}, watchdog timeout {guard.timeout:g} s "
               "(software fallback on the same stream; see docs/dante-failsafe.md)")
+    if rate_guard is not None:
+        print(f"  sample-rate guard: strict, {fs} Hz "
+              "(OS audio settings only; Dante clock sync is not checked; see docs/dante-clocking.md)")
     print("  Ctrl-C to stop.")
     if guard is not None:
         from .failsafe import run_guarded
+        guarded_open = open_stream
+        if rate_guard is not None:
+            from .samplerate import wrap_failsafe
+            guarded_open = wrap_failsafe(rate_guard, guard, open_stream)
         status_code = run_guarded(
             guard,
-            open_stream,
+            guarded_open,
             lambda st: _print_rt_start(st, buf_ms),
             lambda: _print_rt_status(callback, buf_ms),
         )
         _print_rt_summary(callback, t0)
         return status_code
+    if rate_guard is not None:
+        from .samplerate import run_checked
+        return run_checked(
+            rate_guard,
+            stream,
+            lambda st: _print_rt_start(st, buf_ms),
+            lambda: _print_rt_status(callback, buf_ms),
+            lambda: _print_rt_summary(callback, t0),
+        )
     with stream:
         _print_rt_start(stream, buf_ms)
         try:
@@ -538,6 +568,12 @@ def build_parser():
     sp.add_argument("--latency", default="low",
                     help="PortAudio latency hint: low (default), high, or seconds")
     sp.add_argument("--samplerate", type=int, default=48000)
+    sp.add_argument("--strict-samplerate", action="store_true",
+                    help="require input and output devices, the engine, and the opened stream "
+                         "to report the same sample rate; mute and stop on a mismatch")
+    sp.add_argument("--expected-samplerate", type=int, default=None, metavar="HZ",
+                    help="sample rate the operator read in Dante Controller; implies "
+                         "--strict-samplerate and requires --samplerate to equal this value")
     sp.add_argument("--soundcheck", type=float, default=0.0,
                     help="seconds of closed-loop probe identification before passing audio")
     sp.add_argument("--gc-freeze", action="store_true",

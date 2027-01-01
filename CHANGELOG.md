@@ -4,6 +4,14 @@ All notable changes to the Nullyn AI package are documented here.
 Version numbers follow [pyproject.toml](pyproject.toml): patch bumps for
 fixes, minor bumps for features.
 
+## 0.4.39 — 2027-01-01
+
+`nullyn rt` has an opt-in sample-rate mismatch guard (issue #126, software slice of #58). Engine output is byte-identical. Dante clock lock and latency are not yet measured.
+
+- `--strict-samplerate` requires the input and output devices, the engine, and the opened stream to agree on the sample rate. `--expected-samplerate HZ` also checks a rate declared by the operator. A runtime mismatch mutes the output and closes the stream. Default operation is unchanged.
+- New `docs/dante-clocking.md` documents the guard and a provisional clocking policy, with official Audinate sources. Parent issue #58 stays open.
+- New `tests/test_rt_samplerate.py` (64 cases) uses simulated devices only. The suite goes from 843 to 907 tests.
+
 ## 0.4.38 — 2026-12-31
 
 `nullyn rt` has an opt-in software watchdog and fault fallback (issue #124, software slice of #66). Engine output is byte-identical. Fail-over on real devices and Dante networks is not yet measured.
